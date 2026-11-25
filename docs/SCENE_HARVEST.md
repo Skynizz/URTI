@@ -42,6 +42,24 @@ rebuild cost, so it must be measured before it is called a performance gain.
 0. **Shader bank** (done): `shader_bank=1` in `urti.ini` saves every pipeline's shaders, the game's original root
    signatures and a manifest (`shader_bank/manifest.txt`): formats, stages, input layouts, states. First use:
    a census of Red Dead Redemption 2 (DXBC or DXIL, how many pipelines use tessellation or geometry shaders).
+   **Census of Red Dead Redemption 2 (2026-11-25, story mode, `tools/analyse/shader_bank.py`).** All pipelines are
+   created during loading: 1,025 after 96 s, none more after another minute in game.
+
+   | | |
+   |---|---|
+   | Vertex shader format | DXBC: 495 shader model 5.1, 1 in 5.0, 1 in 4.0. **No DXIL.** |
+   | Distinct vertex shaders / root signatures | 497 / 763 |
+   | Writes depth, captured today | 524 pipelines |
+   | Depth tested without depth write (transparents, decals) | 279 |
+   | No depth test (full screen passes, UI) | 189 |
+   | Tessellation, captured / not captured | 28 / 5 |
+   | Geometry or mesh shaders | 0 |
+
+   Consequences: DXIL instrumentation cannot apply to this game at all, and mesh shaders do not matter here. The
+   format-independent method 1 is the one to try. If shaders ever have to be rewritten for this game, it is DXBC
+   token rewriting, not LLVM. The bank itself (the game's compiled shaders) stays on the local disk and is never
+   committed.
+
 1. **Offline capture bench.** A standalone program loads the bank, binds random data to every root parameter
    and vertex stream, and runs each vertex shader through the current replay pipeline and through the candidate
    method. The outputs must match bit for bit. Real game shaders, no game launch, seconds per run.
