@@ -1,4 +1,4 @@
-// URTI live: smoothed colour of the water, used as the base under URTI's reflection. Horizon Forbidden West draws its own low-resolution
+// URTI live: smoothed colour of the water, used as the base under URTI's reflection. Some games draw their own low-resolution
 // reflection into the water: its blocks showed through URTI's sharper reflection (two reflections that do not match). Where the reflection
 // matters, the composition replaces the game's water colour by this low-pass version, which keeps the colour of the water and removes the blocks.
 // Mode 0: average of the water pixels of each 8x8 block of render pixels. Mode 1: blur over 7x7 blocks, weighted by how much water each block holds.

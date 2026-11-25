@@ -269,7 +269,7 @@ struct LiveState
     int aoLevel = 0, reflLevel = 0;
     uint32_t aoCool = 0, reflCool = 0;
     float reflTarget = 3.5f;
-    // smoothed water colour under the reflection (urti.ini water_base=0: off), only with the game camera (Horizon: its low-resolution reflection is in the water)
+    // smoothed water colour under the reflection (urti.ini water_base=0: off), only with the game camera (some games draw their own low-resolution reflection into the water)
     float waterBaseOn = 0.0f, waterGain = 1.5f; // urti.ini water_gain=: weight of the reflection on the water
     ComPtr<ID3D12Resource> waterBase[2];
     ComPtr<ID3D12RootSignature> waterBaseRs;
