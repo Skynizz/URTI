@@ -8,6 +8,7 @@ can capture, and how many distinct vertex shaders and root signatures there are.
 """
 import collections
 import os
+import re
 import struct
 import sys
 
@@ -87,6 +88,16 @@ def main():
             print(f'submitted work, last {min(3, len(probes))} of {len(probes)} windows of 300 presents:')
             for p in probes[-3:]:
                 print('  ' + p)
+            # in game: windows with at least 100 draws of any kind (menus and loading screens draw a handful)
+            names = ['draws', 'indexed', 'indirect draws', 'dispatches', 'mesh dispatches', 'ray dispatches',
+                     'BLAS builds', 'BLAS geometries', 'BLAS triangles', 'TLAS builds', 'TLAS instances']
+            values = [[float(x) for x in re.findall(r'[\d.]+', p)[:len(names)]] for p in probes]
+            game = [v for v in values if v[0] + v[1] + v[2] >= 100]
+            if game:
+                print(f'in game ({len(game)} windows with at least 100 draws), min / median / max per present:')
+                for i, n in enumerate(names):
+                    s = sorted(v[i] for v in game)
+                    print(f'  {n:16s} {s[0]:>10.1f} {s[len(s) // 2]:>10.1f} {s[-1]:>10.1f}')
 
 
 if __name__ == '__main__':

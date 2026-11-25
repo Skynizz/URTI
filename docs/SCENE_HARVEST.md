@@ -36,6 +36,14 @@ rebuild cost, so it must be measured before it is called a performance gain.
    Redemption 2 does not use them. Engines that rasterise in compute (Nanite) escape every draw-level method.
 4. **Geometry rebuilt from depth.** Not planned: it only knows what is on screen, which is what screen-space
    reflections already do. URTI's value is the geometry the screen does not show.
+5. **The game's own acceleration structures** (games with hardware ray tracing; found by the Phantom Blade Zero
+   probe). Keep the GPU address of the last TLAS the game builds, and trace URTI's rays against it after the
+   game's build and before the buffer is reused. Open questions: which of the frame's TLAS builds is the main
+   scene (there are 1 to 2 per present), whether the buffer stays valid until URTI's pass, the game's instance
+   masks and contribution indices (URTI has to use its own hit shaders, so the hit colour comes from the screen
+   and the radiance cache, not from the game's materials), and whether the instances' positions are in world
+   space or relative to the camera. Red Dead Redemption 2 has no ray tracing, so this method does not replace
+   capture there; it is the path for recent games.
 
 ## Steps
 
@@ -73,6 +81,29 @@ rebuild cost, so it must be measured before it is called a performance gain.
    The capture setup works on DXIL 6.6 as well as on DXBC. Start screens draw almost nothing (Phantom Blade Zero:
    5 draws and 2 dispatches per present), so mesh shaders, compute rasterisation and the game's own acceleration
    structures can only be seen in game: `urti_probe.sh --play` installs the probe while the player plays.
+
+   **Phantom Blade Zero in game (2026-11-25, `--play`, about 34,000 presents of play).** 10,334 pipelines
+   (8,520 distinct vertex shaders, all DXIL 6.6); the capture pipeline was created for 3,205 of 3,205 capturable
+   pipelines. Median per present in game:
+
+   | Work | Median (max) per present |
+   |---|---|
+   | Direct draws (plain / indexed) | 16 / 242 |
+   | Indirect draws (`ExecuteIndirect`) | 766 (1,544) |
+   | Compute dispatches | 155 |
+   | Mesh shader dispatches | 0 |
+   | Ray dispatches | 6.1 |
+   | BLAS builds | 19 (about 250,000 triangles) |
+   | TLAS builds | 1.7, about 49,000 instances (56,000) |
+
+   Consequences:
+   - The game is GPU driven: three quarters of its draws are indirect. URTI already intercepts `ExecuteIndirect`,
+     but the replay cost on such a game is still to be measured.
+   - No mesh shaders, here either.
+   - **The game builds its own ray tracing scene every frame**: a TLAS of about 49,000 instances, with the moving
+     objects' BLAS rebuilt each frame. For games that ship hardware ray tracing, URTI can trace against the game's
+     own TLAS (seen through ReShade's `build_acceleration_structure` event) instead of capturing geometry: the
+     whole world, off-screen included, with no replay and no rebuild of its own. That is a new method 5, below.
 
 1. **Offline capture bench.** A standalone program loads the bank, binds random data to every root parameter
    and vertex stream, and runs each vertex shader through the current replay pipeline and through the candidate
