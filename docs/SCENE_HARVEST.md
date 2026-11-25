@@ -112,5 +112,22 @@ rebuild cost, so it must be measured before it is called a performance gain.
    the existing depth test (captured triangles rasterised again must reproduce the game's depth).
 3. Instrumentation research, only if step 2 shows that method 1 is not enough.
 
+## Engine profiles (decided 2026-11-25)
+
+A generic core (capture, shader analysis, lighting) works everywhere; on top of it, engine profiles detected
+automatically supply what an engine always does the same way: G-buffer layout, camera constants, where the
+texture coordinates are, and engine-specific geometry (Nanite). Both recent games probed are Unreal Engine
+(Dawnwalker, Phantom Blade Zero), so Unreal comes first; Red Dead Redemption 2 keeps its own profile (RAGE).
+
+- **Detection** (done): Unreal names every vertex input `ATTRIBUTE<n>`; the add-on logs `URTI engine:` after
+  100 pipelines with an input layout.
+- **G-buffer layout** (probe in place): the bank records each pipeline's pixel shader and render target formats;
+  in game the probe logs the sets of targets drawn into the most and takes up to six snapshots of the G-buffer
+  candidate (copied when the game moves each target out of the render target state).
+  `tools/analyse/gbuffer_snap.py` turns them into images, to check which target holds base colour, normals and
+  roughness in a real Unreal game before the profile takes it as known.
+- **Next**: camera constants of Unreal (its view uniform buffer), texture coordinates from the vertex factory
+  inputs, then the base colour read at capture time for the reflection hit colour.
+
 The sandbox and the bench are for iterating. Nothing is called fixed or faster without a measurement in the
 game at real pace.

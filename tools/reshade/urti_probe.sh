@@ -73,6 +73,7 @@ cleanup
 trap - EXIT
 if [ -f "$OUT/shader_bank/manifest.txt" ]; then
     python "$ROOT/tools/analyse/shader_bank.py" "$OUT" | tee "$OUT/census.txt"
+    if [ -d "$OUT/shader_bank/gbuffer" ]; then python "$ROOT/tools/analyse/gbuffer_snap.py" "$OUT" | tee "$OUT/gbuffer.txt"; fi
 else
     echo "no pipeline recorded (game not started, not DirectX 12, or ReShade did not load the add-on)"
 fi

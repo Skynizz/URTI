@@ -80,6 +80,17 @@ def main():
     for k, n in kinds.most_common():
         print(f'  {n:6d}  {k}')
 
+    # render target layouts of the pipelines that write depth with three targets or more: a deferred engine's
+    # base pass (its G-buffer layout, the same in every game of an engine version)
+    if any('rt' in r for r in rows):
+        ps = {r['ps'] for r in rows if r.get('ps', '-') != '-'}
+        print(f'distinct pixel shaders: {len(ps)}')
+        layouts = collections.Counter(r['rt'] for r in rows if r.get('rt', '-') != '-' and r['writes_depth'] == '1' and r['rt'].count(',') >= 2)
+        if layouts:
+            print('render target formats (DXGI) of pipelines writing depth into 3 targets or more:')
+            for k, n in layouts.most_common(5):
+                print(f'  {n:6d}  {k}')
+
     # what the game submitted (probe lines of the add-on's log, one per 300 presents)
     log = os.path.join(sys.argv[1], 'urti_log.txt')
     if os.path.exists(log):

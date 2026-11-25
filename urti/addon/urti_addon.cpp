@@ -562,6 +562,10 @@ struct PipelineInfo
     bool gsOrMesh = false;
     bool mesh = false;              // mesh (and amplification) shader pipeline: no vertex shader, no stream output
     std::vector<uint8_t> ms;        // its mesh shader (shader bank only)
+    std::vector<uint8_t> ps;        // its pixel shader (shader bank only, released once saved)
+    uint32_t rtCount = 0;           // render target formats declared by the pipeline (shader bank only)
+    uint32_t rtFormats[8] = {};
+    uint32_t dsFormat = 0;
     bool tessUsable = false;        // tessellation only (neither geometry nor mesh), writes depth
     ComPtr<ID3D12PipelineState> shadow;
     bool shadowFailed = false;
@@ -608,8 +612,16 @@ void BankPipeline(PipelineInfo& info, ID3D12Device* device)
         return "dxbc";
     };
     std::string line = "vs=" + save("vs_", info.vs) + " hs=" + save("hs_", info.hs) + " ds=" + save("ds_", info.ds) + " ms=" + save("ms_", info.ms) +
-                       " format=" + format(info.vs.empty() ? info.ms : info.vs) + " so_ok=" + std::to_string(soOk) + " mesh=" + (info.mesh ? "1" : "0");
+                       " ps=" + save("ps_", info.ps) + " format=" + format(info.vs.empty() ? info.ms : info.vs) + " so_ok=" + std::to_string(soOk) +
+                       " mesh=" + (info.mesh ? "1" : "0");
     char buf[256];
+    // render targets (DXGI formats, in order): a deferred engine's base pass writes its G-buffer layout here
+    line += " rt=";
+    for (uint32_t k = 0; k < info.rtCount; k++)
+        line += (k ? "," : "") + std::to_string(info.rtFormats[k]);
+    if (!info.rtCount)
+        line += "-";
+    line += " dsf=" + std::to_string(info.dsFormat);
     {
         std::lock_guard<std::mutex> lock(g_bankMutex);
         const auto it = g_bankRootSignatures.find(reinterpret_cast<uint64_t>(info.rootSignature));
@@ -640,6 +652,27 @@ void BankPipeline(PipelineInfo& info, ID3D12Device* device)
         std::fclose(f);
     }
     g_bankPipelines++;
+}
+
+// engine detection, the first step of engine profiles: Unreal Engine names every vertex input "ATTRIBUTE<n>"
+// (its vertex factories), where other engines use POSITION, NORMAL, TEXCOORD... Decided on the first 100
+// pipelines with an input layout.
+enum class Engine { unknown, unreal, other };
+std::atomic<Engine> g_engine{ Engine::unknown };
+std::atomic<uint32_t> g_layoutsUnreal{ 0 }, g_layoutsOther{ 0 };
+
+void EngineVote(const std::vector<std::string>& semantics)
+{
+    bool attribute = false;
+    for (const std::string& s : semantics)
+        attribute |= _stricmp(s.c_str(), "ATTRIBUTE") == 0;
+    const uint32_t unreal = attribute ? ++g_layoutsUnreal : g_layoutsUnreal.load();
+    const uint32_t other = attribute ? g_layoutsOther.load() : ++g_layoutsOther;
+    if (unreal + other != 100)
+        return;
+    g_engine = unreal >= 90 ? Engine::unreal : Engine::other;
+    Log("URTI engine: %s (%u of %u vertex input layouts use Unreal Engine's ATTRIBUTE inputs)", unreal >= 90 ? "Unreal Engine" : "not Unreal Engine",
+        unreal, unreal + other);
 }
 
 void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects, pipeline pipe)
@@ -678,6 +711,22 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
                 other = true, info.gsOrMesh = true, info.mesh = true;
                 info.ms.assign(static_cast<const uint8_t*>(d->code), static_cast<const uint8_t*>(d->code) + d->code_size);
             }
+            break;
+        case pipeline_subobject_type::pixel_shader:
+            if (const shader_desc* d = static_cast<const shader_desc*>(s.data); g_shaderBank && d && d->code && d->code_size)
+                info.ps.assign(static_cast<const uint8_t*>(d->code), static_cast<const uint8_t*>(d->code) + d->code_size);
+            break;
+        case pipeline_subobject_type::render_target_formats:
+            if (s.data)
+            {
+                info.rtCount = std::min<uint32_t>(s.count, 8);
+                for (uint32_t k = 0; k < info.rtCount; k++)
+                    info.rtFormats[k] = static_cast<uint32_t>(static_cast<const format*>(s.data)[k]);
+            }
+            break;
+        case pipeline_subobject_type::depth_stencil_format:
+            if (s.data)
+                info.dsFormat = static_cast<uint32_t>(*static_cast<const format*>(s.data));
             break;
         case pipeline_subobject_type::geometry_shader:
         case pipeline_subobject_type::amplification_shader:
@@ -731,6 +780,8 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
             break;
         }
     }
+    if (!info.semantics.empty())
+        EngineVote(info.semantics);
     if (!hasVs)
     {
         if (g_shaderBank && info.mesh) // census: mesh shader pipelines escape stream output
@@ -754,7 +805,10 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
     info.tessUsable = info.tessellated && !info.gsOrMesh && !info.hs.empty() && !info.ds.empty() && info.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                       info.rootSignature && info.writesDepth;
     if (g_shaderBank)
+    {
         BankPipeline(info, reinterpret_cast<ID3D12Device*>(dev->get_native()));
+        std::vector<uint8_t>().swap(info.ps); // saved: not kept in memory
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     PipelineInfo& stored = g_pipelines[pipe.handle] = std::move(info);
     for (size_t k = 0; k < stored.layout.size(); k++)
@@ -2626,19 +2680,232 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
 std::atomic<uint64_t> g_probeDraws{ 0 }, g_probeIndexed{ 0 }, g_probeIndirect{ 0 }, g_probeDispatch{ 0 }, g_probeMesh{ 0 }, g_probeRays{ 0 },
     g_probeBlas{ 0 }, g_probeBlasGeometries{ 0 }, g_probeBlasTriangles{ 0 }, g_probeTlas{ 0 }, g_probeTlasInstances{ 0 };
 
-bool ProbeDraw(command_list*, uint32_t, uint32_t, uint32_t, uint32_t)
+// sets of render targets bound with a depth: where the scene's draws go. A deferred engine's G-buffer is the set
+// of three or more targets drawn into the most; snapshots of its targets show which one holds what (base colour,
+// normals, roughness), which an engine profile can then take as known instead of guessing it in every game.
+struct ProbeTargets
+{
+    uint64_t targets[8] = {}; // resources of the last binding under this key (snapshots)
+    uint32_t count = 0;
+    uint64_t draws = 0;       // in the current window of 300 presents
+};
+struct ProbeSnap
+{
+    ComPtr<ID3D12Resource> readback;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    UINT rows = 0;
+    std::string name;
+    uint32_t presents = 0; // since the copy was recorded (read back after a few, when the GPU is done)
+};
+std::mutex g_probeMutex;
+std::unordered_map<std::string, ProbeTargets> g_probeTargets; // key: "count:formats@WxH"
+std::unordered_map<uint64_t, std::string> g_probeBound;       // command list -> key of its targets ("": none)
+std::vector<ProbeSnap> g_probeSnaps;
+std::string g_probeSnapKey;   // set being photographed ("": none)
+uint32_t g_probeSnapDone = 0; // its targets already copied (bit mask)
+uint32_t g_probeSnapCount = 0, g_probeWindowsSinceSnap = 1000;
+constexpr uint32_t kProbeMaxSnaps = 6;
+
+void ProbeBind(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
+{
+    std::string key;
+    uint64_t targets[8] = {};
+    if (dsv.handle && count)
+    {
+        device* dev = cmd->get_device();
+        char buf[160];
+        int n = std::snprintf(buf, sizeof(buf), "%u:", count);
+        uint32_t w = 0, h = 0;
+        for (uint32_t i = 0; i < count && i < 8; i++)
+        {
+            int fmt = 0;
+            if (rtvs[i].handle)
+            {
+                const resource r = dev->get_resource_from_view(rtvs[i]);
+                targets[i] = r.handle;
+                fmt = int(dev->get_resource_view_desc(rtvs[i]).format);
+                if (!w && r.handle)
+                {
+                    const resource_desc d = dev->get_resource_desc(r);
+                    w = d.texture.width, h = d.texture.height;
+                }
+            }
+            n += std::snprintf(buf + n, sizeof(buf) - n, i ? ",%d" : "%d", fmt);
+        }
+        std::snprintf(buf + n, sizeof(buf) - n, "@%ux%u", w, h);
+        key = buf;
+    }
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    if (!key.empty())
+    {
+        ProbeTargets& t = g_probeTargets[key];
+        std::memcpy(t.targets, targets, sizeof(targets));
+        t.count = std::min<uint32_t>(count, 8);
+    }
+    g_probeBound[cmd->get_native()] = std::move(key);
+}
+void ProbeBindTargets(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
+{
+    ProbeBind(cmd, count, rtvs, dsv);
+}
+bool ProbeRenderPass(command_list* cmd, uint32_t count, const render_pass_render_target_desc* rts, const render_pass_depth_stencil_desc* ds, render_pass_flags)
+{
+    resource_view views[8] = {};
+    for (uint32_t i = 0; i < count && i < 8 && rts; i++)
+        views[i] = rts[i].view;
+    ProbeBind(cmd, std::min<uint32_t>(count, 8), views, ds ? ds->view : resource_view{ 0 });
+    return false;
+}
+void ProbeCountDraws(command_list* cmd, uint64_t n)
+{
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    const auto it = g_probeBound.find(cmd->get_native());
+    if (it != g_probeBound.end() && !it->second.empty())
+        if (const auto t = g_probeTargets.find(it->second); t != g_probeTargets.end())
+            t->second.draws += n;
+}
+
+// snapshot: when the game moves a target of the chosen set out of the render target state (the end of its
+// pass, contents complete), the add-on copies it into a readback buffer, in the game's own command list
+void ProbeBarrier(command_list* cmd, uint32_t count, const resource* resources, const resource_usage* oldStates, const resource_usage* newStates)
+{
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    if (g_probeSnapKey.empty())
+        return;
+    const auto t = g_probeTargets.find(g_probeSnapKey);
+    if (t == g_probeTargets.end())
+        return;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const uint32_t oldState = static_cast<uint32_t>(oldStates[i]), newState = static_cast<uint32_t>(newStates[i]);
+        if (!(oldState & D3D12_RESOURCE_STATE_RENDER_TARGET) || (newState & D3D12_RESOURCE_STATE_RENDER_TARGET) || (newState & ~0xFFFFFFu))
+            continue;
+        uint32_t k = 0;
+        while (k < t->second.count && t->second.targets[k] != resources[i].handle)
+            k++;
+        if (k == t->second.count || (g_probeSnapDone & (1u << k)))
+            continue;
+        g_probeSnapDone |= 1u << k;
+        ID3D12Resource* res = reinterpret_cast<ID3D12Resource*>(resources[i].handle);
+        const D3D12_RESOURCE_DESC desc = res->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1)
+            continue;
+        ID3D12Device* device = reinterpret_cast<ID3D12Device*>(cmd->get_device()->get_native());
+        ProbeSnap s;
+        UINT64 rowSize = 0, total = 0;
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &s.footprint, &s.rows, &rowSize, &total);
+        s.readback = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!s.readback)
+            continue;
+        auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(newState);
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+        dst.pResource = s.readback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = s.footprint;
+        src.pResource = res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        // name: snapshot, target index, resource format, size, row pitch (tools/analyse/gbuffer_snap.py)
+        char name[160];
+        std::snprintf(name, sizeof(name), "snap%u_t%u_f%d_%llux%u_p%u.raw", g_probeSnapCount, k, int(desc.Format), (unsigned long long)desc.Width, desc.Height,
+                      s.footprint.Footprint.RowPitch);
+        s.name = name;
+        g_probeSnaps.push_back(std::move(s));
+    }
+    uint32_t wanted = 0;
+    for (uint32_t k = 0; k < t->second.count; k++)
+        wanted |= t->second.targets[k] ? 1u << k : 0;
+    if ((g_probeSnapDone & wanted) == wanted)
+        g_probeSnapKey.clear();
+}
+
+// every present: write the snapshots whose copy is done; every 300 presents: the most drawn-into sets of
+// targets, and the next snapshot of the G-buffer candidate (one every 10 windows, at most kProbeMaxSnaps)
+void ProbeTargetsPresent(bool window)
+{
+    std::vector<ProbeSnap> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_probeMutex);
+        for (auto it = g_probeSnaps.begin(); it != g_probeSnaps.end();)
+            if (++it->presents >= 8)
+                ready.push_back(std::move(*it)), it = g_probeSnaps.erase(it);
+            else
+                ++it;
+    }
+    for (ProbeSnap& s : ready)
+    {
+        void* p = nullptr;
+        const D3D12_RANGE range = { 0, size_t(s.footprint.Footprint.RowPitch) * s.rows };
+        if (FAILED(s.readback->Map(0, &range, &p)))
+            continue;
+        const std::string dir = BankDir() + "\\gbuffer";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        if (FILE* f = std::fopen((dir + "\\" + s.name).c_str(), "wb"))
+        {
+            std::fwrite(static_cast<const uint8_t*>(p) + s.footprint.Offset, 1, range.End, f);
+            std::fclose(f);
+        }
+        const D3D12_RANGE none = { 0, 0 };
+        s.readback->Unmap(0, &none);
+    }
+    if (!window)
+        return;
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    std::vector<std::pair<uint64_t, const std::string*>> order;
+    for (const auto& [key, t] : g_probeTargets)
+        if (t.draws)
+            order.push_back({ t.draws, &key });
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string top;
+    const std::string* gbuffer = nullptr;
+    for (size_t i = 0; i < order.size(); i++)
+    {
+        if (i < 4)
+            top += (i ? ", " : "") + *order[i].second + " " + std::to_string(order[i].first / 300) + " draws";
+        if (!gbuffer && g_probeTargets[*order[i].second].count >= 3 && order[i].first / 300 >= 50)
+            gbuffer = order[i].second;
+    }
+    Log("URTI probe: targets with a depth (count:formats@size draws per present): %s", top.empty() ? "none" : top.c_str());
+    // an unfinished snapshot (a target never left the render target state) is closed: the next one starts clean
+    g_probeSnapKey.clear();
+    if (gbuffer && g_probeSnapCount < kProbeMaxSnaps && ++g_probeWindowsSinceSnap >= 10)
+    {
+        g_probeSnapKey = *gbuffer;
+        g_probeSnapDone = 0;
+        g_probeSnapCount++;
+        g_probeWindowsSinceSnap = 0;
+        Log("URTI probe: snapshot %u of the G-buffer candidate %s", g_probeSnapCount, gbuffer->c_str());
+    }
+    for (auto it = g_probeTargets.begin(); it != g_probeTargets.end();)
+        it = it->second.draws ? (it->second.draws = 0, ++it) : g_probeTargets.erase(it); // unused: resources may be gone
+}
+
+bool ProbeDraw(command_list* cmd, uint32_t, uint32_t, uint32_t, uint32_t)
 {
     g_probeDraws++;
+    ProbeCountDraws(cmd, 1);
     return false;
 }
-bool ProbeDrawIndexed(command_list*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+bool ProbeDrawIndexed(command_list* cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
 {
     g_probeIndexed++;
+    ProbeCountDraws(cmd, 1);
     return false;
 }
-bool ProbeIndirect(command_list*, indirect_command type, resource, uint64_t, uint32_t count, uint32_t)
+bool ProbeIndirect(command_list* cmd, indirect_command type, resource, uint64_t, uint32_t count, uint32_t)
 {
     (type == indirect_command::dispatch_mesh ? g_probeMesh : type == indirect_command::dispatch ? g_probeDispatch : type == indirect_command::dispatch_rays ? g_probeRays : g_probeIndirect) += count;
+    if (type == indirect_command::draw || type == indirect_command::draw_indexed)
+        ProbeCountDraws(cmd, count);
     return false;
 }
 bool ProbeDispatch(command_list*, uint32_t, uint32_t, uint32_t)
@@ -2680,7 +2947,8 @@ bool ProbeBuildAs(command_list*, acceleration_structure_type type, acceleration_
 void ProbePresent(command_queue*, swapchain*, const rect*, const rect*, uint32_t, const rect*)
 {
     static uint32_t presents = 0;
-    if (++presents < 300)
+    ProbeTargetsPresent(++presents >= 300);
+    if (presents < 300)
         return;
     const double n = presents;
     presents = 0;
@@ -2733,6 +3001,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
             reshade::register_event<reshade::addon_event::dispatch_mesh>(ProbeDispatchMesh);
             reshade::register_event<reshade::addon_event::dispatch_rays>(ProbeDispatchRays);
             reshade::register_event<reshade::addon_event::build_acceleration_structure>(ProbeBuildAs);
+            reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ProbeBindTargets);
+            reshade::register_event<reshade::addon_event::begin_render_pass>(ProbeRenderPass);
+            reshade::register_event<reshade::addon_event::barrier>(ProbeBarrier);
             reshade::register_event<reshade::addon_event::present>(ProbePresent);
         }
         break;
