@@ -80,6 +80,7 @@ std::vector<uint64_t> g_captureFrames;
 std::vector<uint64_t> g_photoFrames; // urti.ini photo_frames=: snapshots at these presents (sandbox, tests)
 uint32_t g_capturePresents = 4; // the capture lasts several presents (frame generation: one in two without a game draw)
 bool g_liveAtStart = false;      // urti.ini live=1: live RT effects from launch
+bool g_shaderBank = false;       // urti.ini shader_bank=1: save the game's shaders and root signatures (offline capture bench)
 uint32_t g_calibrationInterval = 180;
 bool g_liveCapture = false;
 std::atomic<uint32_t> g_presentDraws{ 0 }; // game draws since the last present (0: generated frame)
@@ -392,11 +393,57 @@ void ReadSettings(HMODULE module)
                 g_calibrationInterval = std::max(30, std::atoi(l.c_str() + 21));
             if (l.rfind("capture_presents=", 0) == 0)
                 g_capturePresents = std::max(1u, (uint32_t)std::strtoul(l.c_str() + 17, nullptr, 10));
+            if (l.rfind("shader_bank=", 0) == 0)
+                g_shaderBank = std::atoi(l.c_str() + 12) != 0;
         }
         std::fclose(f);
     }
     std::sort(g_captureFrames.begin(), g_captureFrames.end());
     std::sort(g_photoFrames.begin(), g_photoFrames.end());
+}
+
+// ------------------------------------------------------------------------------------------------
+// shader bank (urti.ini shader_bank=1): the game's real shaders and root signatures, saved once each,
+// so that capture methods (stream output replay, stream output on the game's own pipelines, DXIL
+// instrumentation) can be compared offline on real code, without launching the game.
+// Folder shader_bank next to the log: vs_/hs_/ds_<hash>.dxil, rs_<hash>.bin (the game's original
+// root signature, before ALLOW_STREAM_OUTPUT), and manifest.txt: one line per distinct pipeline.
+// ------------------------------------------------------------------------------------------------
+
+std::mutex g_bankMutex;
+std::unordered_map<uint64_t, uint64_t> g_bankRootSignatures; // root signature object -> hash of its blob
+std::unordered_set<std::string> g_bankLines;
+std::atomic<uint32_t> g_bankPipelines{ 0 };
+
+uint64_t BankHash(const void* data, size_t size)
+{
+    uint64_t h = 1469598103934665603ull; // FNV-1a
+    for (size_t i = 0; i < size; i++)
+        h = (h ^ static_cast<const uint8_t*>(data)[i]) * 1099511628211ull;
+    return h;
+}
+
+std::string BankDir()
+{
+    const std::string dir = g_dir + "\\shader_bank";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    return dir;
+}
+
+// writes the blob once (name = prefix + hash) and returns its hash
+uint64_t BankSave(const char* prefix, const char* ext, const void* data, size_t size)
+{
+    const uint64_t h = BankHash(data, size);
+    char name[64];
+    std::snprintf(name, sizeof(name), "\\%s%016llx.%s", prefix, (unsigned long long)h, ext);
+    const std::string path = BankDir() + name;
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        if (FILE* f = std::fopen(path.c_str(), "wb"))
+        {
+            std::fwrite(data, 1, size, f);
+            std::fclose(f);
+        }
+    return h;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -406,8 +453,26 @@ void ReadSettings(HMODULE module)
 using PFN_CreateRootSignature = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 PFN_CreateRootSignature g_createRootSignature = nullptr;
 std::atomic<int> g_rootSignaturesPatched{ 0 };
+HRESULT HookCreateRootSignaturePatched(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size, REFIID riid, void** out);
 
 HRESULT STDMETHODCALLTYPE HookCreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size, REFIID riid, void** out)
+{
+    if (g_shaderBank && blob && size)
+    {
+        // the game's original blob; the created object is known after the call
+        const uint64_t h = BankSave("rs_", "bin", blob, size);
+        const HRESULT hr = HookCreateRootSignaturePatched(self, nodeMask, blob, size, riid, out);
+        if (SUCCEEDED(hr) && out && *out)
+        {
+            std::lock_guard<std::mutex> lock(g_bankMutex);
+            g_bankRootSignatures[reinterpret_cast<uint64_t>(*out)] = h;
+        }
+        return hr;
+    }
+    return HookCreateRootSignaturePatched(self, nodeMask, blob, size, riid, out);
+}
+
+HRESULT HookCreateRootSignaturePatched(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size, REFIID riid, void** out)
 {
     ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
@@ -503,6 +568,65 @@ struct PipelineInfo
 std::mutex g_mutex;
 std::unordered_map<uint64_t, PipelineInfo> g_pipelines;
 std::atomic<uint32_t> g_pipelinesSeen{ 0 }, g_pipelinesUsable{ 0 }, g_shadowFailures{ 0 };
+
+// shader bank: one manifest line per distinct pipeline (shaders, root signature, input layout, states)
+void BankPipeline(const PipelineInfo& info)
+{
+    auto save = [](const char* prefix, const std::vector<uint8_t>& code) {
+        char s[24] = "-";
+        if (!code.empty())
+            std::snprintf(s, sizeof(s), "%016llx", (unsigned long long)BankSave(prefix, "cso", code.data(), code.size()));
+        return std::string(s);
+    };
+    // bytecode format: "dxil" (shader model 6, LLVM based) or "dxbc" (shader model 5.x); DXIL instrumentation
+    // only applies to the first
+    auto format = [](const std::vector<uint8_t>& code) -> const char* {
+        if (code.size() < 32 || std::memcmp(code.data(), "DXBC", 4) != 0)
+            return "?";
+        uint32_t chunks = 0;
+        std::memcpy(&chunks, code.data() + 28, 4);
+        for (uint32_t c = 0; c < chunks && 32 + 4 * (c + 1) <= code.size(); c++)
+        {
+            uint32_t offset = 0;
+            std::memcpy(&offset, code.data() + 32 + 4 * c, 4);
+            if (offset + 4 <= code.size() && std::memcmp(code.data() + offset, "DXIL", 4) == 0)
+                return "dxil";
+        }
+        return "dxbc";
+    };
+    std::string line = "vs=" + save("vs_", info.vs) + " hs=" + save("hs_", info.hs) + " ds=" + save("ds_", info.ds) + " format=" + format(info.vs);
+    char buf[256];
+    {
+        std::lock_guard<std::mutex> lock(g_bankMutex);
+        const auto it = g_bankRootSignatures.find(reinterpret_cast<uint64_t>(info.rootSignature));
+        if (it != g_bankRootSignatures.end())
+            std::snprintf(buf, sizeof(buf), " rs=%016llx", (unsigned long long)it->second);
+        else
+            std::snprintf(buf, sizeof(buf), " rs=-");
+    }
+    line += buf;
+    std::snprintf(buf, sizeof(buf), " topology=%d writes_depth=%d depth_tested=%d blends=%d gs_or_mesh=%d usable=%d tess_usable=%d layout=",
+                  int(info.topology), int(info.writesDepth), int(info.depthTested), int(info.blends), int(info.gsOrMesh), int(info.usable),
+                  int(info.tessUsable));
+    line += buf;
+    for (size_t k = 0; k < info.layout.size(); k++)
+    {
+        const D3D12_INPUT_ELEMENT_DESC& e = info.layout[k];
+        std::snprintf(buf, sizeof(buf), "%s%s:%u:%u:%u:%u:%u", k ? ";" : "", info.semantics[k].c_str(), e.SemanticIndex, unsigned(e.Format), e.InputSlot,
+                      e.AlignedByteOffset, e.InstanceDataStepRate);
+        line += buf;
+    }
+    std::lock_guard<std::mutex> lock(g_bankMutex);
+    if (!g_bankLines.insert(line).second)
+        return;
+    if (FILE* f = std::fopen((BankDir() + "\\manifest.txt").c_str(), "a"))
+    {
+        std::fputs(line.c_str(), f);
+        std::fputc('\n', f);
+        std::fclose(f);
+    }
+    g_bankPipelines++;
+}
 
 void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects, pipeline pipe)
 {
@@ -602,6 +726,8 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
     info.otherStage = other;
     info.tessUsable = info.tessellated && !info.gsOrMesh && !info.hs.empty() && !info.ds.empty() && info.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                       info.rootSignature && info.writesDepth;
+    if (g_shaderBank)
+        BankPipeline(info);
     std::lock_guard<std::mutex> lock(g_mutex);
     PipelineInfo& stored = g_pipelines[pipe.handle] = std::move(info);
     for (size_t k = 0; k < stored.layout.size(); k++)
