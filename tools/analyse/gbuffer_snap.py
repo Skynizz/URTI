@@ -3,7 +3,8 @@
 Usage: python gbuffer_snap.py <folder containing shader_bank>
 
 The probe copies every target of the set of render targets the game draws into the most (the G-buffer of a
-deferred engine) to shader_bank/gbuffer/snapN_tK_fFORMAT_WxH_pPITCH.raw. This writes, next to shader_bank, a
+deferred engine) each time a pass finishes writing it, to
+shader_bank/gbuffer/snapN_tK_sCOPY_(rt|uav)_fFORMAT_WxH_pPITCH.raw. This writes, next to shader_bank, a
 gbuffer_png folder with one image per target (RGB, plus alpha when the format has one) and prints each channel's
 range, which is what tells base colour (sRGB, 0 to 1, colourful), normals (around 0.5) and roughness or masks
 (one value per channel) apart.
@@ -75,20 +76,21 @@ def main():
     src = os.path.join(root, 'shader_bank', 'gbuffer')
     dst = os.path.join(root, 'gbuffer_png')
     os.makedirs(dst, exist_ok=True)
-    pattern = re.compile(r'snap(\d+)_t(\d+)_f(\d+)_(\d+)x(\d+)_p(\d+)\.raw')
+    pattern = re.compile(r'snap(\d+)_t(\d+)_s(\d+)_(rt|uav)_f(\d+)_(\d+)x(\d+)_p(\d+)\.raw')
     for name in sorted(os.listdir(src)):
         m = pattern.fullmatch(name)
         if not m:
             continue
-        snap, target, fmt, w, h, pitch = map(int, m.groups())
+        snap, target, seq, state, fmt, w, h, pitch = m.groups()
+        snap, target, seq, fmt, w, h, pitch = map(int, (snap, target, seq, fmt, w, h, pitch))
         if fmt not in FORMATS:
             print(f'{name}: format {fmt} not decoded')
             continue
         bpp, kind = FORMATS[fmt]
         img = decode(open(os.path.join(src, name), 'rb').read(), kind, w, h, pitch, bpp)
         stats = ', '.join(f'{"RGBA"[i]} {img[..., i].min():.3g}..{img[..., i].mean():.3g}..{img[..., i].max():.3g}' for i in range(img.shape[-1]))
-        print(f'snapshot {snap} target {target}: format {fmt} ({kind}) {w}x{h}: {stats}')
-        base = os.path.join(dst, f'snap{snap}_t{target}_f{fmt}')
+        print(f'snapshot {snap} target {target} copy {seq} (after {state} writes): format {fmt} ({kind}) {w}x{h}: {stats}')
+        base = os.path.join(dst, f'snap{snap}_t{target}_s{seq}_{state}_f{fmt}')
         rgb = img[..., :3] if img.shape[-1] >= 3 else np.concatenate([img, np.zeros((h, w, 3 - img.shape[-1]), np.float32)], -1)
         Image.fromarray(to_image(rgb)).save(base + '_rgb.png')
         if img.shape[-1] == 4:

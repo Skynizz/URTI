@@ -2701,20 +2701,22 @@ std::mutex g_probeMutex;
 std::unordered_map<std::string, ProbeTargets> g_probeTargets; // key: "count:formats@WxH"
 std::unordered_map<uint64_t, std::string> g_probeBound;       // command list -> key of its targets ("": none)
 std::vector<ProbeSnap> g_probeSnaps;
-std::string g_probeSnapKey;   // set being photographed ("": none)
-uint32_t g_probeSnapDone = 0; // its targets already copied (bit mask)
-uint32_t g_probeSnapCount = 0, g_probeWindowsSinceSnap = 1000;
-constexpr uint32_t kProbeMaxSnaps = 6;
+std::string g_probeSnapKey;   // set being photographed ("": none), for two presents
+uint32_t g_probeSnapCopies[8] = {}; // copies of each of its targets in that time (every end of writing: Unreal Engine 5
+                                    // writes part of its G-buffer by draws, then the rest in compute)
+uint32_t g_probeSnapCount = 0, g_probeSnapPresents = 0, g_probeWindowsSinceSnap = 1000;
+constexpr uint32_t kProbeMaxSnaps = 6, kProbeCopiesPerTarget = 4;
 
+// key: 'd' (depth bound) or 'n' (none), target count, view formats, size of the first target. "n0": draws with no
+// target at all (rasterisers that write through UAVs, such as Nanite's visibility buffer)
 void ProbeBind(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
 {
     std::string key;
     uint64_t targets[8] = {};
-    if (dsv.handle && count)
     {
         device* dev = cmd->get_device();
         char buf[160];
-        int n = std::snprintf(buf, sizeof(buf), "%u:", count);
+        int n = std::snprintf(buf, sizeof(buf), "%c%u:", dsv.handle ? 'd' : 'n', count);
         uint32_t w = 0, h = 0;
         for (uint32_t i = 0; i < count && i < 8; i++)
         {
@@ -2736,13 +2738,15 @@ void ProbeBind(command_list* cmd, uint32_t count, const resource_view* rtvs, res
         key = buf;
     }
     std::lock_guard<std::mutex> lock(g_probeMutex);
-    if (!key.empty())
-    {
-        ProbeTargets& t = g_probeTargets[key];
-        std::memcpy(t.targets, targets, sizeof(targets));
-        t.count = std::min<uint32_t>(count, 8);
-    }
+    ProbeTargets& t = g_probeTargets[key];
+    std::memcpy(t.targets, targets, sizeof(targets));
+    t.count = std::min<uint32_t>(count, 8);
     g_probeBound[cmd->get_native()] = std::move(key);
+}
+void ProbeResetList(command_list* cmd)
+{
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    g_probeBound[cmd->get_native()] = "n0"; // a reset command list has no target bound
 }
 void ProbeBindTargets(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
 {
@@ -2760,13 +2764,11 @@ void ProbeCountDraws(command_list* cmd, uint64_t n)
 {
     std::lock_guard<std::mutex> lock(g_probeMutex);
     const auto it = g_probeBound.find(cmd->get_native());
-    if (it != g_probeBound.end() && !it->second.empty())
-        if (const auto t = g_probeTargets.find(it->second); t != g_probeTargets.end())
-            t->second.draws += n;
+    g_probeTargets[it != g_probeBound.end() ? it->second : std::string("?")].draws += n;
 }
 
-// snapshot: when the game moves a target of the chosen set out of the render target state (the end of its
-// pass, contents complete), the add-on copies it into a readback buffer, in the game's own command list
+// snapshot: every time the game moves a target of the chosen set out of the render target or UAV state (the end
+// of a pass writing it), the add-on copies it into a readback buffer, in the game's own command list
 void ProbeBarrier(command_list* cmd, uint32_t count, const resource* resources, const resource_usage* oldStates, const resource_usage* newStates)
 {
     std::lock_guard<std::mutex> lock(g_probeMutex);
@@ -2778,14 +2780,15 @@ void ProbeBarrier(command_list* cmd, uint32_t count, const resource* resources, 
     for (uint32_t i = 0; i < count; i++)
     {
         const uint32_t oldState = static_cast<uint32_t>(oldStates[i]), newState = static_cast<uint32_t>(newStates[i]);
-        if (!(oldState & D3D12_RESOURCE_STATE_RENDER_TARGET) || (newState & D3D12_RESOURCE_STATE_RENDER_TARGET) || (newState & ~0xFFFFFFu))
+        constexpr uint32_t written = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        if (!(oldState & written) || (newState & written) || (newState & ~0xFFFFFFu))
             continue;
         uint32_t k = 0;
         while (k < t->second.count && t->second.targets[k] != resources[i].handle)
             k++;
-        if (k == t->second.count || (g_probeSnapDone & (1u << k)))
+        if (k == t->second.count || g_probeSnapCopies[k] >= kProbeCopiesPerTarget)
             continue;
-        g_probeSnapDone |= 1u << k;
+        const uint32_t sequence = g_probeSnapCopies[k]++;
         ID3D12Resource* res = reinterpret_cast<ID3D12Resource*>(resources[i].handle);
         const D3D12_RESOURCE_DESC desc = res->GetDesc();
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1)
@@ -2814,18 +2817,15 @@ void ProbeBarrier(command_list* cmd, uint32_t count, const resource* resources, 
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
-        // name: snapshot, target index, resource format, size, row pitch (tools/analyse/gbuffer_snap.py)
+        // name: snapshot, target index, copy order, state written from (rt or uav), resource format, size, row pitch
+        // (tools/analyse/gbuffer_snap.py)
         char name[160];
-        std::snprintf(name, sizeof(name), "snap%u_t%u_f%d_%llux%u_p%u.raw", g_probeSnapCount, k, int(desc.Format), (unsigned long long)desc.Width, desc.Height,
+        std::snprintf(name, sizeof(name), "snap%u_t%u_s%u_%s_f%d_%llux%u_p%u.raw", g_probeSnapCount, k, sequence,
+                      (oldState & D3D12_RESOURCE_STATE_RENDER_TARGET) ? "rt" : "uav", int(desc.Format), (unsigned long long)desc.Width, desc.Height,
                       s.footprint.Footprint.RowPitch);
         s.name = name;
         g_probeSnaps.push_back(std::move(s));
     }
-    uint32_t wanted = 0;
-    for (uint32_t k = 0; k < t->second.count; k++)
-        wanted |= t->second.targets[k] ? 1u << k : 0;
-    if ((g_probeSnapDone & wanted) == wanted)
-        g_probeSnapKey.clear();
 }
 
 // every present: write the snapshots whose copy is done; every 300 presents: the most drawn-into sets of
@@ -2835,6 +2835,8 @@ void ProbeTargetsPresent(bool window)
     std::vector<ProbeSnap> ready;
     {
         std::lock_guard<std::mutex> lock(g_probeMutex);
+        if (!g_probeSnapKey.empty() && ++g_probeSnapPresents > 2) // armed for two frames (recording may run a frame ahead)
+            g_probeSnapKey.clear();
         for (auto it = g_probeSnaps.begin(); it != g_probeSnaps.end();)
             if (++it->presents >= 8)
                 ready.push_back(std::move(*it)), it = g_probeSnaps.erase(it);
@@ -2869,18 +2871,19 @@ void ProbeTargetsPresent(bool window)
     const std::string* gbuffer = nullptr;
     for (size_t i = 0; i < order.size(); i++)
     {
-        if (i < 4)
+        if (i < 6)
             top += (i ? ", " : "") + *order[i].second + " " + std::to_string(order[i].first / 300) + " draws";
-        if (!gbuffer && g_probeTargets[*order[i].second].count >= 3 && order[i].first / 300 >= 50)
+        if (!gbuffer && (*order[i].second)[0] == 'd' && g_probeTargets[*order[i].second].count >= 3 && order[i].first / 300 >= 5)
             gbuffer = order[i].second;
     }
-    Log("URTI probe: targets with a depth (count:formats@size draws per present): %s", top.empty() ? "none" : top.c_str());
-    // an unfinished snapshot (a target never left the render target state) is closed: the next one starts clean
-    g_probeSnapKey.clear();
+    Log("URTI probe: render targets (d: with depth, n: without; count:formats@size draws per present): %s", top.empty() ? "none" : top.c_str());
+    if (gbuffer)
+        Log("URTI probe: G-buffer candidate %s, %llu draws per present", gbuffer->c_str(), (unsigned long long)(g_probeTargets[*gbuffer].draws / 300));
     if (gbuffer && g_probeSnapCount < kProbeMaxSnaps && ++g_probeWindowsSinceSnap >= 10)
     {
         g_probeSnapKey = *gbuffer;
-        g_probeSnapDone = 0;
+        std::memset(g_probeSnapCopies, 0, sizeof(g_probeSnapCopies));
+        g_probeSnapPresents = 0;
         g_probeSnapCount++;
         g_probeWindowsSinceSnap = 0;
         Log("URTI probe: snapshot %u of the G-buffer candidate %s", g_probeSnapCount, gbuffer->c_str());
@@ -3004,6 +3007,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
             reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(ProbeBindTargets);
             reshade::register_event<reshade::addon_event::begin_render_pass>(ProbeRenderPass);
             reshade::register_event<reshade::addon_event::barrier>(ProbeBarrier);
+            reshade::register_event<reshade::addon_event::reset_command_list>(ProbeResetList);
             reshade::register_event<reshade::addon_event::present>(ProbePresent);
         }
         break;

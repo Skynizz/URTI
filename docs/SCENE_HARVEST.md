@@ -126,6 +126,13 @@ texture coordinates are, and engine-specific geometry (Nanite). Both recent game
   candidate (copied when the game moves each target out of the render target state).
   `tools/analyse/gbuffer_snap.py` turns them into images, to check which target holds base colour, normals and
   roughness in a real Unreal game before the profile takes it as known.
+- **First result, Dawnwalker (Unreal Engine 5, 2026-11-25)**: detection reports Unreal (100 of 100 layouts). The
+  G-buffer layout is Unreal's: 3,400 pipelines write five targets of formats 26 or 10, 24, 87, 91, 87 (scene
+  colour, then GBufferA normals in R10G10B10A2, GBufferB, GBufferC base colour in sRGB, GBufferD), almost all with
+  depth test and no depth write (after a depth pre-pass). Only about 17 draws per present go into it, against
+  about 2,600 indirect draws per present elsewhere: Nanite rasterises into its own buffers, so the first probe
+  (threshold of 50 draws) took no snapshot. The probe now counts draws without targets too, lowers the threshold
+  and copies each target at every end of writing (render target or UAV) for two frames, to see what Nanite adds.
 - **Next**: camera constants of Unreal (its view uniform buffer), texture coordinates from the vertex factory
   inputs, then the base colour read at capture time for the reflection hit colour.
 
