@@ -60,6 +60,20 @@ rebuild cost, so it must be measured before it is called a performance gain.
    token rewriting, not LLVM. The bank itself (the game's compiled shaders) stays on the local disk and is never
    committed.
 
+   **Probe of other games (2026-11-25, `tools/reshade/urti_probe.sh`, start screens only, no input).** The probe
+   adds the add-on to an existing ReShade install, records every pipeline and tries to create its capture pipeline
+   (stream output) right away, so the current method is tested on every pipeline without playing.
+
+   | Game (engine) | Pipelines | Vertex shader format | Capture pipeline created | Mesh shader pipelines |
+   |---|---|---|---|---|
+   | Red Dead Redemption 2 (RAGE) | 1,025 | DXBC 5.1 | not measured (first bank) | 0 |
+   | The Blood of Dawnwalker (Unreal Engine 5) | 3,154 | DXIL 6.6 | 984 of 984 (100 %) | 0 |
+   | Phantom Blade Zero | 314 | DXIL 6.6 | 116 of 116 (100 %) | 0 |
+
+   The capture setup works on DXIL 6.6 as well as on DXBC. Start screens draw almost nothing (Phantom Blade Zero:
+   5 draws and 2 dispatches per present), so mesh shaders, compute rasterisation and the game's own acceleration
+   structures can only be seen in game: `urti_probe.sh --play` installs the probe while the player plays.
+
 1. **Offline capture bench.** A standalone program loads the bank, binds random data to every root parameter
    and vertex stream, and runs each vertex shader through the current replay pipeline and through the candidate
    method. The outputs must match bit for bit. Real game shaders, no game launch, seconds per run.

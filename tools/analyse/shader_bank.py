@@ -48,10 +48,22 @@ def main():
     for h in vs:
         models[shader_model(os.path.join(bank, f'vs_{h}.cso'))] += 1
     print('vertex shader formats:', ', '.join(f'{f} {m}: {n}' for (f, m), n in models.most_common()))
+    ms = {r['ms'] for r in rows if r.get('ms', '-') != '-'}
+    if ms:
+        mmodels = collections.Counter(shader_model(os.path.join(bank, f'ms_{h}.cso')) for h in ms)
+        print('mesh shader formats:', ', '.join(f'{f} {m}: {n}' for (f, m), n in mmodels.most_common()))
+
+    # current capture method (stream output replay), tried on every capturable pipeline when the bank was written
+    tried = [r for r in rows if r.get('so_ok', '-1') != '-1']
+    if tried:
+        ok = sum(r['so_ok'] == '1' for r in tried)
+        print(f'capture pipeline (stream output) created: {ok} of {len(tried)} capturable pipelines ({100 * ok / len(tried):.1f} %)')
 
     kinds = collections.Counter()
     for r in rows:
-        if r['gs_or_mesh'] == '1':
+        if r.get('mesh') == '1':
+            kinds['mesh shader (not capturable by stream output)'] += 1
+        elif r['gs_or_mesh'] == '1':
             kinds['geometry or mesh stage'] += 1
         elif r['hs'] != '-':
             kinds['tessellation (captured)' if r['tess_usable'] == '1' else 'tessellation (not captured)'] += 1
@@ -66,6 +78,15 @@ def main():
     print('pipelines by kind:')
     for k, n in kinds.most_common():
         print(f'  {n:6d}  {k}')
+
+    # what the game submitted (probe lines of the add-on's log, one per 300 presents)
+    log = os.path.join(sys.argv[1], 'urti_log.txt')
+    if os.path.exists(log):
+        probes = [l.split('per present: ', 1)[1].strip() for l in open(log, encoding='utf-8', errors='replace') if 'URTI probe: per present:' in l]
+        if probes:
+            print(f'submitted work, last {min(3, len(probes))} of {len(probes)} windows of 300 presents:')
+            for p in probes[-3:]:
+                print('  ' + p)
 
 
 if __name__ == '__main__':

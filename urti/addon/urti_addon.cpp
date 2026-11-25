@@ -560,6 +560,8 @@ struct PipelineInfo
     bool otherStage = false;        // geometry, tessellation or mesh shader
     std::vector<uint8_t> hs, ds;    // tessellation: replayed with it (Red Dead's terrain), output after the domain shader
     bool gsOrMesh = false;
+    bool mesh = false;              // mesh (and amplification) shader pipeline: no vertex shader, no stream output
+    std::vector<uint8_t> ms;        // its mesh shader (shader bank only)
     bool tessUsable = false;        // tessellation only (neither geometry nor mesh), writes depth
     ComPtr<ID3D12PipelineState> shadow;
     bool shadowFailed = false;
@@ -569,9 +571,20 @@ std::mutex g_mutex;
 std::unordered_map<uint64_t, PipelineInfo> g_pipelines;
 std::atomic<uint32_t> g_pipelinesSeen{ 0 }, g_pipelinesUsable{ 0 }, g_shadowFailures{ 0 };
 
-// shader bank: one manifest line per distinct pipeline (shaders, root signature, input layout, states)
-void BankPipeline(const PipelineInfo& info)
+ID3D12PipelineState* GetShadow(ID3D12Device* device, PipelineInfo& info);
+
+// shader bank: one manifest line per distinct pipeline (shaders, root signature, input layout, states).
+// With a device, the capture pipeline (stream output) of every capturable pipeline is created right away:
+// so_ok=1 means the current capture method works on it (compatibility census without playing).
+void BankPipeline(PipelineInfo& info, ID3D12Device* device)
 {
+    int soOk = -1;
+    if (device && (info.usable || info.tessUsable))
+    {
+        for (size_t k = 0; k < info.layout.size(); k++)
+            info.layout[k].SemanticName = info.semantics[k].c_str(); // (set again after the move into g_pipelines)
+        soOk = GetShadow(device, info) ? 1 : 0;
+    }
     auto save = [](const char* prefix, const std::vector<uint8_t>& code) {
         char s[24] = "-";
         if (!code.empty())
@@ -594,7 +607,8 @@ void BankPipeline(const PipelineInfo& info)
         }
         return "dxbc";
     };
-    std::string line = "vs=" + save("vs_", info.vs) + " hs=" + save("hs_", info.hs) + " ds=" + save("ds_", info.ds) + " format=" + format(info.vs);
+    std::string line = "vs=" + save("vs_", info.vs) + " hs=" + save("hs_", info.hs) + " ds=" + save("ds_", info.ds) + " ms=" + save("ms_", info.ms) +
+                       " format=" + format(info.vs.empty() ? info.ms : info.vs) + " so_ok=" + std::to_string(soOk) + " mesh=" + (info.mesh ? "1" : "0");
     char buf[256];
     {
         std::lock_guard<std::mutex> lock(g_bankMutex);
@@ -658,8 +672,14 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
                     .assign(static_cast<const uint8_t*>(d->code), static_cast<const uint8_t*>(d->code) + d->code_size);
             }
             break;
-        case pipeline_subobject_type::geometry_shader:
         case pipeline_subobject_type::mesh_shader:
+            if (const shader_desc* d = static_cast<const shader_desc*>(s.data); d && d->code && d->code_size)
+            {
+                other = true, info.gsOrMesh = true, info.mesh = true;
+                info.ms.assign(static_cast<const uint8_t*>(d->code), static_cast<const uint8_t*>(d->code) + d->code_size);
+            }
+            break;
+        case pipeline_subobject_type::geometry_shader:
         case pipeline_subobject_type::amplification_shader:
         case pipeline_subobject_type::compute_shader:
             if (s.data && static_cast<const shader_desc*>(s.data)->code_size)
@@ -712,7 +732,14 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
         }
     }
     if (!hasVs)
+    {
+        if (g_shaderBank && info.mesh) // census: mesh shader pipelines escape stream output
+        {
+            info.rootSignature = reinterpret_cast<ID3D12RootSignature*>(layout.handle);
+            BankPipeline(info, nullptr);
+        }
         return;
+    }
     g_pipelinesSeen++;
     info.rootSignature = reinterpret_cast<ID3D12RootSignature*>(layout.handle);
     // only geometry that writes depth counts: a full-screen pass reading it does not describe the scene
@@ -727,7 +754,7 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
     info.tessUsable = info.tessellated && !info.gsOrMesh && !info.hs.empty() && !info.ds.empty() && info.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                       info.rootSignature && info.writesDepth;
     if (g_shaderBank)
-        BankPipeline(info);
+        BankPipeline(info, reinterpret_cast<ID3D12Device*>(dev->get_native()));
     std::lock_guard<std::mutex> lock(g_mutex);
     PipelineInfo& stored = g_pipelines[pipe.handle] = std::move(info);
     for (size_t k = 0; k < stored.layout.size(); k++)
@@ -2589,6 +2616,80 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
     }
     g.frame++;
 }
+
+// ------------------------------------------------------------------------------------------------
+// probe (shader_bank=1): what the game submits, counted over 300 presents. Tells which capture route a game
+// needs: classic draws (stream output), mesh shader dispatches, compute only (software rasterisation), and
+// whether the game builds its own ray tracing acceleration structures that URTI could reuse.
+// ------------------------------------------------------------------------------------------------
+
+std::atomic<uint64_t> g_probeDraws{ 0 }, g_probeIndexed{ 0 }, g_probeIndirect{ 0 }, g_probeDispatch{ 0 }, g_probeMesh{ 0 }, g_probeRays{ 0 },
+    g_probeBlas{ 0 }, g_probeBlasGeometries{ 0 }, g_probeBlasTriangles{ 0 }, g_probeTlas{ 0 }, g_probeTlasInstances{ 0 };
+
+bool ProbeDraw(command_list*, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+    g_probeDraws++;
+    return false;
+}
+bool ProbeDrawIndexed(command_list*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+{
+    g_probeIndexed++;
+    return false;
+}
+bool ProbeIndirect(command_list*, indirect_command type, resource, uint64_t, uint32_t count, uint32_t)
+{
+    (type == indirect_command::dispatch_mesh ? g_probeMesh : type == indirect_command::dispatch ? g_probeDispatch : type == indirect_command::dispatch_rays ? g_probeRays : g_probeIndirect) += count;
+    return false;
+}
+bool ProbeDispatch(command_list*, uint32_t, uint32_t, uint32_t)
+{
+    g_probeDispatch++;
+    return false;
+}
+bool ProbeDispatchMesh(command_list*, uint32_t, uint32_t, uint32_t)
+{
+    g_probeMesh++;
+    return false;
+}
+bool ProbeDispatchRays(command_list*, resource, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, resource, uint64_t, uint64_t,
+                       uint64_t, uint32_t, uint32_t, uint32_t)
+{
+    g_probeRays++;
+    return false;
+}
+bool ProbeBuildAs(command_list*, acceleration_structure_type type, acceleration_structure_build_flags, uint32_t count, const acceleration_structure_build_input* inputs, resource,
+                  uint64_t, resource_view, resource_view, acceleration_structure_build_mode)
+{
+    if (type == acceleration_structure_type::top_level)
+    {
+        g_probeTlas++;
+        for (uint32_t i = 0; i < count; i++)
+            if (inputs[i].type == acceleration_structure_build_input_type::instances)
+                g_probeTlasInstances += inputs[i].instances.count;
+    }
+    else
+    {
+        g_probeBlas++;
+        g_probeBlasGeometries += count;
+        for (uint32_t i = 0; i < count; i++)
+            if (inputs[i].type == acceleration_structure_build_input_type::triangles)
+                g_probeBlasTriangles += (inputs[i].triangles.index_count ? inputs[i].triangles.index_count : inputs[i].triangles.vertex_count) / 3;
+    }
+    return false;
+}
+void ProbePresent(command_queue*, swapchain*, const rect*, const rect*, uint32_t, const rect*)
+{
+    static uint32_t presents = 0;
+    if (++presents < 300)
+        return;
+    const double n = presents;
+    presents = 0;
+    Log("URTI probe: per present: draws %.0f, indexed %.0f, indirect draws %.0f, dispatches %.0f, mesh dispatches %.0f, ray dispatches %.1f, "
+        "BLAS builds %.1f (geometries %.0f, triangles %.0f), TLAS builds %.2f (instances %.0f); pipelines in the bank %u",
+        g_probeDraws.exchange(0) / n, g_probeIndexed.exchange(0) / n, g_probeIndirect.exchange(0) / n, g_probeDispatch.exchange(0) / n, g_probeMesh.exchange(0) / n,
+        g_probeRays.exchange(0) / n, g_probeBlas.exchange(0) / n, g_probeBlasGeometries.exchange(0) / n, g_probeBlasTriangles.exchange(0) / n, g_probeTlas.exchange(0) / n,
+        g_probeTlasInstances.exchange(0) / n, g_bankPipelines.load());
+}
 } // namespace
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
@@ -2623,6 +2724,17 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
         reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
         reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
+        if (g_shaderBank)
+        {
+            reshade::register_event<reshade::addon_event::draw>(ProbeDraw);
+            reshade::register_event<reshade::addon_event::draw_indexed>(ProbeDrawIndexed);
+            reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ProbeIndirect);
+            reshade::register_event<reshade::addon_event::dispatch>(ProbeDispatch);
+            reshade::register_event<reshade::addon_event::dispatch_mesh>(ProbeDispatchMesh);
+            reshade::register_event<reshade::addon_event::dispatch_rays>(ProbeDispatchRays);
+            reshade::register_event<reshade::addon_event::build_acceleration_structure>(ProbeBuildAs);
+            reshade::register_event<reshade::addon_event::present>(ProbePresent);
+        }
         break;
     case DLL_PROCESS_DETACH:
         UnpatchVtables();
