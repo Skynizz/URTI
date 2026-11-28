@@ -2695,6 +2695,7 @@ struct ProbeSnap
     ComPtr<ID3D12Resource> readback;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
     UINT rows = 0;
+    UINT64 bytes = 0; // buffer size: the last row has no padding up to the row pitch
     std::string name;
     uint32_t presents = 0; // since the copy was recorded (read back after a few, when the GPU is done)
 };
@@ -2714,6 +2715,7 @@ struct ProbeArmed
     ComPtr<ID3D12Resource> first, last;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
     UINT rows = 0;
+    UINT64 bytes = 0;
     std::string name; // "snapN_tK_%s_fF_WxH_pP.raw", %s = copy and state written from
     uint32_t copies = 0;
     bool firstUav = false, lastUav = false;
@@ -2738,6 +2740,7 @@ void ProbeCopy(command_list* cmd, uint32_t k, uint64_t handle, uint32_t stateBef
         ID3D12Device* device = reinterpret_cast<ID3D12Device*>(cmd->get_device()->get_native());
         UINT64 rowSize = 0, total = 0;
         device->GetCopyableFootprints(&desc, 0, 1, 0, &a.footprint, &a.rows, &rowSize, &total);
+        a.bytes = total;
         a.first = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         a.last = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         if (!a.first || !a.last)
@@ -2900,6 +2903,7 @@ void ProbeDisarm() // g_probeMutex held
             s.readback = which ? a.last : a.first;
             s.footprint = a.footprint;
             s.rows = a.rows;
+            s.bytes = a.bytes;
             s.name = name;
             g_probeSnaps.push_back(std::move(s));
         }
@@ -2934,16 +2938,26 @@ void ProbeTargetsPresent(bool window)
     for (ProbeSnap& s : ready)
     {
         void* p = nullptr;
-        const D3D12_RANGE range = { 0, size_t(s.footprint.Footprint.RowPitch) * s.rows };
-        if (!s.readback || FAILED(s.readback->Map(0, &range, &p)))
+        const D3D12_RANGE range = { 0, size_t(s.bytes) };
+        const HRESULT hr = s.readback ? s.readback->Map(0, &range, &p) : E_POINTER;
+        if (FAILED(hr))
+        {
+            Log("URTI probe: snapshot %s not read back (0x%08x)", s.name.c_str(), unsigned(hr));
             continue;
+        }
         const std::string dir = BankDir() + "\\gbuffer";
         CreateDirectoryA(dir.c_str(), nullptr);
         if (FILE* f = std::fopen((dir + "\\" + s.name).c_str(), "wb"))
         {
-            std::fwrite(static_cast<const uint8_t*>(p) + s.footprint.Offset, 1, range.End, f);
+            std::fwrite(static_cast<const uint8_t*>(p) + s.footprint.Offset, 1, range.End - s.footprint.Offset, f);
+            // padded to whole rows: the file is row pitch x rows (tools/analyse/gbuffer_snap.py)
+            const std::vector<uint8_t> pad(size_t(s.footprint.Footprint.RowPitch) * s.rows - (range.End - s.footprint.Offset));
+            std::fwrite(pad.data(), 1, pad.size(), f);
             std::fclose(f);
+            Log("URTI probe: snapshot written: %s", s.name.c_str());
         }
+        else
+            Log("URTI probe: snapshot %s: file not created (%s)", s.name.c_str(), dir.c_str());
         const D3D12_RANGE none = { 0, 0 };
         s.readback->Unmap(0, &none);
     }
