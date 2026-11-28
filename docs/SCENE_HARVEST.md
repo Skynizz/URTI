@@ -133,7 +133,16 @@ texture coordinates are, and engine-specific geometry (Nanite). Both recent game
   about 2,600 indirect draws per present elsewhere: Nanite rasterises into its own buffers, so the first probe
   (threshold of 50 draws) took no snapshot. The probe now counts draws without targets too, lowers the threshold
   and copies each target at every end of writing (render target or UAV) for two frames, to see what Nanite adds.
-- **Next**: camera constants of Unreal (its view uniform buffer), texture coordinates from the vertex factory
+- **G-buffer of Unreal Engine 5 verified in game (Dawnwalker, 2026-11-28)**: six snapshots read back (the first
+  attempt asked `Map` for whole rows, past the end of the buffer, and failed silently). The five targets are
+  Unreal's: 0 scene colour (R11G11B10 float, lit image), 1 GBufferA world-space normals (R10G10B10A2),
+  2 GBufferB metallic / specular / roughness / shading model (B8G8R8A8), 3 GBufferC base colour, unlit, sRGB
+  (B8G8R8A8), 4 GBufferD custom data. Nanite geometry (trees, rocks) is in it: Nanite writes the same G-buffer
+  after its own rasterisation. A second candidate with three B8G8R8A8 targets sometimes wins on draw count: the
+  decal buffer (DBuffer). The profile can therefore take, for an Unreal game, base colour, normals and roughness
+  of every visible pixel as known, without guessing.
+- **Next**: the Unreal profile in live mode (bind GBufferA/B/C by their layout instead of RDR2's heuristics),
+  camera constants of Unreal (its view uniform buffer), texture coordinates from the vertex factory
   inputs, then the base colour read at capture time for the reflection hit colour.
 
 The sandbox and the bench are for iterating. Nothing is called fixed or faster without a measurement in the
