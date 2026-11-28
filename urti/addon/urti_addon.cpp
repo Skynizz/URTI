@@ -28,6 +28,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -2701,18 +2702,81 @@ std::mutex g_probeMutex;
 std::unordered_map<std::string, ProbeTargets> g_probeTargets; // key: "count:formats@WxH"
 std::unordered_map<uint64_t, std::string> g_probeBound;       // command list -> key of its targets ("": none)
 std::vector<ProbeSnap> g_probeSnaps;
-std::string g_probeSnapKey;   // set being photographed ("": none), for two presents
-uint32_t g_probeSnapCopies[8] = {}; // copies of each of its targets in that time (every end of writing: Unreal Engine 5
-                                    // writes part of its G-buffer by draws, then the rest in compute)
+std::string g_probeSnapKey; // set being photographed ("": none), for two presents
 uint32_t g_probeSnapCount = 0, g_probeSnapPresents = 0, g_probeWindowsSinceSnap = 1000;
-constexpr uint32_t kProbeMaxSnaps = 6, kProbeCopiesPerTarget = 4;
+constexpr uint32_t kProbeMaxSnaps = 6;
+// per target of the set being photographed: its first and its last copy in those two presents (Unreal Engine 5
+// writes its G-buffer in several passes: the last copy holds them all). A copy is taken when a pass that wrote the
+// target ends: the game binds other targets on that command list (the target is then still a render target), or a
+// barrier moves it out of the render target or UAV state.
+struct ProbeArmed
+{
+    ComPtr<ID3D12Resource> first, last;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    UINT rows = 0;
+    std::string name; // "snapN_tK_%s_fF_WxH_pP.raw", %s = copy and state written from
+    uint32_t copies = 0;
+    bool firstUav = false, lastUav = false;
+};
+ProbeArmed g_probeArmed[8];
+std::unordered_map<uint64_t, uint32_t> g_probeStates;    // target of the set -> its state, as far as barriers tell
+std::unordered_map<uint64_t, uint32_t> g_probeListDraws; // command list -> draws since its last binding of targets
+std::unordered_map<uint64_t, std::pair<std::array<uint64_t, 8>, uint32_t>> g_probeListTargets; // command list -> its bound targets
+uint64_t g_probeDiagBarriers = 0, g_probeDiagTouches = 0; // while armed: barrier events, of them on the set's targets
+std::set<std::pair<uint32_t, uint32_t>> g_probeDiagPairs; // their (old, new) states
+
+void ProbeCopy(command_list* cmd, uint32_t k, uint64_t handle, uint32_t stateBefore, bool fromUav) // g_probeMutex held
+{
+    ProbeArmed& a = g_probeArmed[k];
+    ID3D12Resource* res = reinterpret_cast<ID3D12Resource*>(handle);
+    const D3D12_RESOURCE_DESC desc = res->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1 ||
+        (stateBefore & ~0xFFFFFFu))
+        return;
+    if (!a.first)
+    {
+        ID3D12Device* device = reinterpret_cast<ID3D12Device*>(cmd->get_device()->get_native());
+        UINT64 rowSize = 0, total = 0;
+        device->GetCopyableFootprints(&desc, 0, 1, 0, &a.footprint, &a.rows, &rowSize, &total);
+        a.first = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        a.last = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!a.first || !a.last)
+        {
+            a.first.Reset(), a.last.Reset();
+            return;
+        }
+        char name[160];
+        std::snprintf(name, sizeof(name), "snap%u_t%u_%%s_f%d_%llux%u_p%u.raw", g_probeSnapCount, k, int(desc.Format), (unsigned long long)desc.Width,
+                      desc.Height, a.footprint.Footprint.RowPitch);
+        a.name = name;
+    }
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(stateBefore);
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+    dst.pResource = a.copies ? a.last.Get() : a.first.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = a.footprint;
+    src.pResource = res;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+    (a.copies ? a.lastUav : a.firstUav) = fromUav;
+    a.copies++;
+}
 
 // key: 'd' (depth bound) or 'n' (none), target count, view formats, size of the first target. "n0": draws with no
 // target at all (rasterisers that write through UAVs, such as Nanite's visibility buffer)
 void ProbeBind(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
 {
     std::string key;
-    uint64_t targets[8] = {};
+    std::array<uint64_t, 8> targets = {};
     {
         device* dev = cmd->get_device();
         char buf[160];
@@ -2737,16 +2801,38 @@ void ProbeBind(command_list* cmd, uint32_t count, const resource_view* rtvs, res
         std::snprintf(buf + n, sizeof(buf) - n, "@%ux%u", w, h);
         key = buf;
     }
+    const uint64_t list = cmd->get_native();
     std::lock_guard<std::mutex> lock(g_probeMutex);
+    // the pass that drew into the set being photographed ends on this list: copy its targets
+    if (!g_probeSnapKey.empty() && g_probeListDraws[list])
+        if (const auto bound = g_probeBound.find(list); bound != g_probeBound.end() && bound->second == g_probeSnapKey)
+        {
+            const auto& [old, oldCount] = g_probeListTargets[list];
+            for (uint32_t k = 0; k < oldCount; k++)
+                if (old[k])
+                {
+                    const auto st = g_probeStates.find(old[k]);
+                    const uint32_t state = st != g_probeStates.end() ? st->second : uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if (state & D3D12_RESOURCE_STATE_RENDER_TARGET)
+                        ProbeCopy(cmd, k, old[k], state, false);
+                }
+        }
     ProbeTargets& t = g_probeTargets[key];
-    std::memcpy(t.targets, targets, sizeof(targets));
+    std::memcpy(t.targets, targets.data(), sizeof(t.targets));
     t.count = std::min<uint32_t>(count, 8);
-    g_probeBound[cmd->get_native()] = std::move(key);
+    if (key == g_probeSnapKey)
+        for (uint32_t k = 0; k < t.count; k++)
+            if (targets[k])
+                g_probeStates[targets[k]] = D3D12_RESOURCE_STATE_RENDER_TARGET; // bound as a target: in that state to draw
+    g_probeListTargets[list] = { targets, t.count };
+    g_probeListDraws[list] = 0;
+    g_probeBound[list] = std::move(key);
 }
 void ProbeResetList(command_list* cmd)
 {
     std::lock_guard<std::mutex> lock(g_probeMutex);
     g_probeBound[cmd->get_native()] = "n0"; // a reset command list has no target bound
+    g_probeListDraws[cmd->get_native()] = 0;
 }
 void ProbeBindTargets(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
 {
@@ -2765,67 +2851,69 @@ void ProbeCountDraws(command_list* cmd, uint64_t n)
     std::lock_guard<std::mutex> lock(g_probeMutex);
     const auto it = g_probeBound.find(cmd->get_native());
     g_probeTargets[it != g_probeBound.end() ? it->second : std::string("?")].draws += n;
+    g_probeListDraws[cmd->get_native()] += uint32_t(n);
 }
 
-// snapshot: every time the game moves a target of the chosen set out of the render target or UAV state (the end
-// of a pass writing it), the add-on copies it into a readback buffer, in the game's own command list
 void ProbeBarrier(command_list* cmd, uint32_t count, const resource* resources, const resource_usage* oldStates, const resource_usage* newStates)
 {
     std::lock_guard<std::mutex> lock(g_probeMutex);
     if (g_probeSnapKey.empty())
         return;
+    g_probeDiagBarriers++;
     const auto t = g_probeTargets.find(g_probeSnapKey);
     if (t == g_probeTargets.end())
         return;
     for (uint32_t i = 0; i < count; i++)
     {
-        const uint32_t oldState = static_cast<uint32_t>(oldStates[i]), newState = static_cast<uint32_t>(newStates[i]);
-        constexpr uint32_t written = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        if (!(oldState & written) || (newState & written) || (newState & ~0xFFFFFFu))
-            continue;
         uint32_t k = 0;
         while (k < t->second.count && t->second.targets[k] != resources[i].handle)
             k++;
-        if (k == t->second.count || g_probeSnapCopies[k] >= kProbeCopiesPerTarget)
+        if (k == t->second.count)
             continue;
-        const uint32_t sequence = g_probeSnapCopies[k]++;
-        ID3D12Resource* res = reinterpret_cast<ID3D12Resource*>(resources[i].handle);
-        const D3D12_RESOURCE_DESC desc = res->GetDesc();
-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1)
-            continue;
-        ID3D12Device* device = reinterpret_cast<ID3D12Device*>(cmd->get_device()->get_native());
-        ProbeSnap s;
-        UINT64 rowSize = 0, total = 0;
-        device->GetCopyableFootprints(&desc, 0, 1, 0, &s.footprint, &s.rows, &rowSize, &total);
-        s.readback = MakeBuffer(device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-        if (!s.readback)
-            continue;
-        auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
-        D3D12_RESOURCE_BARRIER b = {};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(newState);
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        list->ResourceBarrier(1, &b);
-        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
-        dst.pResource = s.readback.Get();
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint = s.footprint;
-        src.pResource = res;
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list->ResourceBarrier(1, &b);
-        // name: snapshot, target index, copy order, state written from (rt or uav), resource format, size, row pitch
-        // (tools/analyse/gbuffer_snap.py)
-        char name[160];
-        std::snprintf(name, sizeof(name), "snap%u_t%u_s%u_%s_f%d_%llux%u_p%u.raw", g_probeSnapCount, k, sequence,
-                      (oldState & D3D12_RESOURCE_STATE_RENDER_TARGET) ? "rt" : "uav", int(desc.Format), (unsigned long long)desc.Width, desc.Height,
-                      s.footprint.Footprint.RowPitch);
-        s.name = name;
-        g_probeSnaps.push_back(std::move(s));
+        const uint32_t oldState = static_cast<uint32_t>(oldStates[i]), newState = static_cast<uint32_t>(newStates[i]);
+        g_probeDiagTouches++;
+        if (g_probeDiagPairs.size() < 12)
+            g_probeDiagPairs.insert({ oldState, newState });
+        g_probeStates[resources[i].handle] = newState;
+        constexpr uint32_t written = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        if ((oldState & written) && !(newState & written))
+            ProbeCopy(cmd, k, resources[i].handle, newState, !(oldState & D3D12_RESOURCE_STATE_RENDER_TARGET));
     }
+}
+
+// end of the two armed presents: the copies go to the write queue, and what was seen is logged
+void ProbeDisarm() // g_probeMutex held
+{
+    std::string copies, pairs;
+    for (uint32_t k = 0; k < 8; k++)
+    {
+        ProbeArmed& a = g_probeArmed[k];
+        if (a.copies)
+            copies += (copies.empty() ? "" : " ") + std::string("t") + std::to_string(k) + ":" + std::to_string(a.copies);
+        for (int which = 0; which < 2 && which < int(a.copies); which++)
+        {
+            char tag[16];
+            std::snprintf(tag, sizeof(tag), "s%d_%s", which, (which ? a.lastUav : a.firstUav) ? "uav" : "rt");
+            char name[200];
+            std::snprintf(name, sizeof(name), a.name.c_str(), tag);
+            ProbeSnap s;
+            s.readback = which ? a.last : a.first;
+            s.footprint = a.footprint;
+            s.rows = a.rows;
+            s.name = name;
+            g_probeSnaps.push_back(std::move(s));
+        }
+        a = ProbeArmed();
+    }
+    for (const auto& [o, n] : g_probeDiagPairs)
+        pairs += (pairs.empty() ? "" : ", ") + std::to_string(o) + ">" + std::to_string(n);
+    Log("URTI probe: snapshot %u done: copies per target %s; barrier events %llu, %llu on the set's targets (old>new states: %s)", g_probeSnapCount,
+        copies.empty() ? "none" : copies.c_str(), (unsigned long long)g_probeDiagBarriers, (unsigned long long)g_probeDiagTouches,
+        pairs.empty() ? "none" : pairs.c_str());
+    g_probeDiagBarriers = g_probeDiagTouches = 0;
+    g_probeDiagPairs.clear();
+    g_probeStates.clear();
+    g_probeSnapKey.clear();
 }
 
 // every present: write the snapshots whose copy is done; every 300 presents: the most drawn-into sets of
@@ -2836,7 +2924,7 @@ void ProbeTargetsPresent(bool window)
     {
         std::lock_guard<std::mutex> lock(g_probeMutex);
         if (!g_probeSnapKey.empty() && ++g_probeSnapPresents > 2) // armed for two frames (recording may run a frame ahead)
-            g_probeSnapKey.clear();
+            ProbeDisarm();
         for (auto it = g_probeSnaps.begin(); it != g_probeSnaps.end();)
             if (++it->presents >= 8)
                 ready.push_back(std::move(*it)), it = g_probeSnaps.erase(it);
@@ -2847,7 +2935,7 @@ void ProbeTargetsPresent(bool window)
     {
         void* p = nullptr;
         const D3D12_RANGE range = { 0, size_t(s.footprint.Footprint.RowPitch) * s.rows };
-        if (FAILED(s.readback->Map(0, &range, &p)))
+        if (!s.readback || FAILED(s.readback->Map(0, &range, &p)))
             continue;
         const std::string dir = BankDir() + "\\gbuffer";
         CreateDirectoryA(dir.c_str(), nullptr);
@@ -2879,10 +2967,10 @@ void ProbeTargetsPresent(bool window)
     Log("URTI probe: render targets (d: with depth, n: without; count:formats@size draws per present): %s", top.empty() ? "none" : top.c_str());
     if (gbuffer)
         Log("URTI probe: G-buffer candidate %s, %llu draws per present", gbuffer->c_str(), (unsigned long long)(g_probeTargets[*gbuffer].draws / 300));
-    if (gbuffer && g_probeSnapCount < kProbeMaxSnaps && ++g_probeWindowsSinceSnap >= 10)
+    g_probeWindowsSinceSnap++;
+    if (gbuffer && g_probeSnapKey.empty() && g_probeSnapCount < kProbeMaxSnaps && g_probeWindowsSinceSnap >= 10)
     {
         g_probeSnapKey = *gbuffer;
-        std::memset(g_probeSnapCopies, 0, sizeof(g_probeSnapCopies));
         g_probeSnapPresents = 0;
         g_probeSnapCount++;
         g_probeWindowsSinceSnap = 0;
@@ -2907,8 +2995,8 @@ bool ProbeDrawIndexed(command_list* cmd, uint32_t, uint32_t, uint32_t, int32_t, 
 bool ProbeIndirect(command_list* cmd, indirect_command type, resource, uint64_t, uint32_t count, uint32_t)
 {
     (type == indirect_command::dispatch_mesh ? g_probeMesh : type == indirect_command::dispatch ? g_probeDispatch : type == indirect_command::dispatch_rays ? g_probeRays : g_probeIndirect) += count;
-    if (type == indirect_command::draw || type == indirect_command::draw_indexed)
-        ProbeCountDraws(cmd, count);
+    if (type != indirect_command::dispatch && type != indirect_command::dispatch_mesh && type != indirect_command::dispatch_rays)
+        ProbeCountDraws(cmd, count); // draws, and command signatures ReShade reports as unknown (draws with root constants)
     return false;
 }
 bool ProbeDispatch(command_list*, uint32_t, uint32_t, uint32_t)
