@@ -83,6 +83,7 @@ std::vector<uint64_t> g_captureFrames;
 std::vector<uint64_t> g_photoFrames; // urti.ini photo_frames=: snapshots at these presents (sandbox, tests)
 uint32_t g_capturePresents = 4; // the capture lasts several presents (frame generation: one in two without a game draw)
 bool g_liveAtStart = false;      // urti.ini live=1: live RT effects from launch
+bool g_dred = false;             // urti.ini dred=1: D3D12 device removed extended data (breadcrumbs, page fault), logged on removal
 bool g_shaderBank = false;       // urti.ini shader_bank=1: save the game's shaders and root signatures (offline capture bench)
 uint32_t g_calibrationInterval = 180;
 bool g_liveCapture = false;
@@ -396,6 +397,8 @@ void ReadSettings(HMODULE module)
                 g_calibrationInterval = std::max(30, std::atoi(l.c_str() + 21));
             if (l.rfind("capture_presents=", 0) == 0)
                 g_capturePresents = std::max(1u, (uint32_t)std::strtoul(l.c_str() + 17, nullptr, 10));
+            if (l.rfind("dred=", 0) == 0)
+                g_dred = std::atoi(l.c_str() + 5) != 0;
             if (l.rfind("shader_bank=", 0) == 0)
                 g_shaderBank = std::atoi(l.c_str() + 12) != 0;
         }
@@ -976,6 +979,7 @@ bool InitResources(ID3D12Device* device)
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence))))
         return false;
     g.list->Close();
+    g.list->SetName(L"URTI capture list");
     g.draws.resize(kMaxDraws);
     g.device = device;
     return true;
@@ -1029,10 +1033,12 @@ void OnInitDevice(device* dev)
 
 void NrdDestroy(); // urti_nrd.inl
 
+void LogDeviceRemoved(ID3D12Device* device, const char* where);
 void OnDestroyDevice(device* dev)
 {
     if (!OurDevice(dev))
         return;
+    LogDeviceRemoved(g.device, "device destruction");
     NrdDestroy();
     g.phase = Phase::Idle;
     g.so.Reset(), g.counters.Reset(), g.zeros.Reset(), g.soReadback.Reset(), g.counterReadback.Reset(), g.depthReadback.Reset();
@@ -1932,8 +1938,27 @@ void CopyDepthAtClear(command_list* cmd, resource_view dsv)
 
 // Depth copy by ReShade (Generic Depth module, urti_depth.fx effect): the safest route
 // in a real game, ReShade knowing when and how to copy it; its copy is readable by shaders.
+// stall measurement: a handler of the add-on that blocks the game's thread for more than 100 ms is logged (some games
+// close themselves after a few seconds without a frame: "the application has been suspended")
+struct UrtiStallTimer
+{
+    const char* name;
+    LARGE_INTEGER t0;
+    explicit UrtiStallTimer(const char* n) : name(n) { QueryPerformanceCounter(&t0); }
+    ~UrtiStallTimer()
+    {
+        LARGE_INTEGER t1, f;
+        QueryPerformanceCounter(&t1), QueryPerformanceFrequency(&f);
+        const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(f.QuadPart);
+        static std::atomic<int> logged{ 0 };
+        if (ms > 100.0 && logged++ < 40)
+            Log("URTI stall: %s took %.0f ms (frame %llu)", name, ms, (unsigned long long)g.frame);
+    }
+};
+
 void OnFinishEffects(effect_runtime* runtime, command_list* cmd, resource_view, resource_view)
 {
+    UrtiStallTimer stallTimer("finish effects");
     if (g.phase != Phase::WaitingDepth || g.depthCopied || !OurDevice(runtime->get_device()))
         return;
     const effect_texture_variable var = runtime->find_texture_variable("urti.fx", "UrtiDepth");
@@ -2343,11 +2368,119 @@ void Finish(ID3D12CommandQueue* q)
     g.captureIndex++;
 }
 
+// crash diagnostics: an access violation or similar is logged with the module and offset of the faulting
+// instruction (a game that quits without a report: which module crashed), the D3D12 device's removal is logged with
+// its reason
+// device removed: reason, and with dred=1 the GPU's last operations per command list (the first one not completed is
+// where the GPU stopped) and the page fault's address with the allocations around it
+void LogDeviceRemoved(ID3D12Device* device, const char* where)
+{
+    static std::atomic<bool> once{ false };
+    if (!device)
+        return;
+    const HRESULT removed = device->GetDeviceRemovedReason();
+    if (SUCCEEDED(removed) || once.exchange(true))
+        return;
+    Log("URTI crash: the D3D12 device was removed (reason 0x%08lx), seen at %s", (unsigned long)removed, where);
+    ComPtr<ID3D12DeviceRemovedExtendedData1> dred;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred))))
+    {
+        Log("URTI crash: no extended data (dred=1 in urti.ini to get it)");
+        return;
+    }
+    auto narrow = [](const wchar_t* w) {
+        std::string out;
+        for (; w && *w && out.size() < 80; w++)
+            out += *w < 128 ? char(*w) : '?';
+        return out.empty() ? std::string("-") : out;
+    };
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc = {};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&bc)))
+    {
+        int lists = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE1* n = bc.pHeadAutoBreadcrumbNode; n && lists < 12; n = n->pNext)
+        {
+            const uint32_t done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+            if (done >= n->BreadcrumbCount)
+                continue; // completed
+            std::string ops;
+            for (uint32_t k = done > 3 ? done - 3 : 0; k < n->BreadcrumbCount && k < done + 4; k++)
+                ops += (k == done ? " [" : " ") + std::to_string(int(n->pCommandHistory[k])) + (k == done ? "]" : "");
+            Log("URTI crash: unfinished list %p '%s' on queue '%s': %u of %u operations done; around the stop (D3D12_AUTO_BREADCRUMB_OP):%s", n->pCommandList,
+                narrow(n->pCommandListDebugNameW).c_str(), narrow(n->pCommandQueueDebugNameW).c_str(), done, n->BreadcrumbCount, ops.c_str());
+            lists++;
+        }
+        if (!lists)
+            Log("URTI crash: breadcrumbs: every list completed");
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 pf = {};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&pf)) && pf.PageFaultVA)
+    {
+        std::string live, freed;
+        int k = 0;
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadExistingAllocationNode; a && k < 6; a = a->pNext, k++)
+            live += " '" + narrow(a->ObjectNameW) + "'";
+        k = 0;
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadRecentFreedAllocationNode; a && k < 6; a = a->pNext, k++)
+            freed += " '" + narrow(a->ObjectNameW) + "'";
+        Log("URTI crash: page fault at GPU address 0x%llx; allocations there:%s; recently freed there:%s", (unsigned long long)pf.PageFaultVA,
+            live.empty() ? " none" : live.c_str(), freed.empty() ? " none" : freed.c_str());
+    }
+    Log("URTI crash: URTI's own lists: capture %p", g.list.Get());
+}
+
+PVOID g_crashHandler = nullptr; // removed when ReShade unloads the add-on (it does at every device the game destroys)
+LONG CALLBACK UrtiCrashHandler(EXCEPTION_POINTERS* e)
+{
+    const DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION && code != 0xC0000409)
+        return EXCEPTION_CONTINUE_SEARCH;
+    static std::atomic<int> logged{ 0 };
+    if (logged++ >= 16)
+        return EXCEPTION_CONTINUE_SEARCH;
+    auto where = [](uint64_t address, char* out, size_t size) {
+        HMODULE m = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &m) && m)
+        {
+            GetModuleFileNameA(m, name, sizeof(name));
+            const char* base = std::strrchr(name, '\\');
+            std::snprintf(out, size, "%s+0x%llx", base ? base + 1 : name, (unsigned long long)(address - reinterpret_cast<uint64_t>(m)));
+        }
+        else
+            std::snprintf(out, size, "0x%llx", (unsigned long long)address);
+    };
+    char at[320];
+    where(reinterpret_cast<uint64_t>(e->ExceptionRecord->ExceptionAddress), at, sizeof(at));
+    // return addresses on the stack (a few that fall inside a module): which code called the faulting one
+    std::string callers;
+    const uint64_t* sp = reinterpret_cast<const uint64_t*>(e->ContextRecord->Rsp);
+    for (int i = 0, found = 0; i < 256 && found < 8; i++)
+    {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(sp + i, &mi, sizeof(mi)) || mi.State != MEM_COMMIT)
+            break;
+        HMODULE m = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(sp[i]), &m) && m)
+        {
+            char c[320];
+            where(sp[i], c, sizeof(c));
+            callers += std::string(" ") + c, found++;
+        }
+    }
+    Log("URTI crash: exception 0x%08lx at %s (thread %lu); return addresses on the stack:%s", code, at, GetCurrentThreadId(), callers.c_str());
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, uint32_t, const rect*)
 {
+    UrtiStallTimer stallTimer("present");
     device* dev = queue->get_device();
     if (dev->get_api() != device_api::d3d12)
         return;
+    if (g.device)
+        LogDeviceRemoved(g.device, "present");
     if (!g.device)
     {
         // the device that presents the image: the only one used
@@ -3122,6 +3255,18 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         ReadSettings(module);
+        g_crashHandler = AddVectoredExceptionHandler(1, UrtiCrashHandler);
+        if (g_dred)
+        {
+            ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dredSettings;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+            {
+                dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dredSettings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                Log("URTI: device removed extended data on (dred=1)");
+            }
+        }
         CamScanRegister();
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
@@ -3163,6 +3308,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         }
         break;
     case DLL_PROCESS_DETACH:
+        if (g_crashHandler)
+            RemoveVectoredExceptionHandler(g_crashHandler), g_crashHandler = nullptr;
+        Log("URTI: add-on unloaded (device destroyed or process exit)");
         UnpatchVtables();
         reshade::unregister_addon(module);
         break;

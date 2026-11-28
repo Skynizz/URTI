@@ -1183,8 +1183,11 @@ void LiveHotReload(ID3D12Device* device)
             // roughness, shading model, so in memory roughness is byte 0 (channel 0, inverted into smoothness). Lines of
             // urti.ini still override these defaults
             const bool unreal = g_engine.load() == Engine::unreal;
+            // queue_sync off: Unreal Engine 5 runs async compute queues that wait on its graphics queue; a GPU wait of the present
+            // queue on those queues closed a loop (each queue waiting on the other), the GPU stopped without being reset and
+            // the game, without frames, closed itself ("the application has been suspended", Dawnwalker, 2026-11-28)
             if (unreal)
-                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0;
+                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0, queueSyncIni = 0;
             char line[256];
             while (std::fgets(line, sizeof(line), f))
             {
@@ -1834,6 +1837,7 @@ double LiveTraceMs()
 
 void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, resource_view)
 {
+    UrtiStallTimer stallTimer("begin effects");
     if (!OurDevice(runtime->get_device()))
         return;
     if (live.toggleSplit.exchange(false))
@@ -1975,7 +1979,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
     // every game draw executed so far finished before this computation: the game executes its lists on a different queue from
     // the present queue, and nothing orders them; what had just been executed (water, late in the frame) had not
     // written its vertices or its counter yet: empty object, blinking reflection. Wait on the GPU, not on the CPU
-    if (live.queueSyncOn)
+    // (never with Unreal Engine, even before the settings are read again for it: see the profile, a GPU wait loop)
+    if (live.queueSyncOn && g_engine.load() != Engine::unreal)
     {
         ID3D12CommandQueue* presentQueue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -5562,6 +5567,7 @@ bool OnOpenOverlay(effect_runtime*, bool open, input_source)
 // photo_frames=: urti_photo_<present>.ppm, to compare two launches frame by frame)
 void OnReshadePresent(effect_runtime* runtime)
 {
+    UrtiStallTimer stallTimer("ReShade present");
     if (!OurDevice(runtime->get_device()))
         return;
     // "URTI" menu checkbox: unticked, no RT computation at all (capture, structure, shadows, reflections, composition);
