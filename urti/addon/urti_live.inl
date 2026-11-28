@@ -3357,7 +3357,20 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
     // per-frame rebuild can follow). Built first from the objects of the frame's scene, removed from the cache
     if (live.geoOn && !live.geoPool && live.geoconvPso && live.geoinstPso && live.motionBuf)
     {
+        // reserve: geo_mb (1,000 MB), but at most a third of the video memory still free under Windows' budget for the game.
+        // A game that already fills its video memory (Unreal Engine 5) otherwise spills into system memory: the whole
+        // machine runs short of RAM
         live.geoPoolBytes = live.geoWantBytes;
+        if (DXGI_QUERY_VIDEO_MEMORY_INFO local, nonLocal; GpuMemory(local, nonLocal) && local.Budget > 0)
+        {
+            const uint64_t free = local.Budget > local.CurrentUsage ? local.Budget - local.CurrentUsage : 0;
+            const uint64_t cap = std::max<uint64_t>(64ull * 1048576, free / 3);
+            if (cap < live.geoPoolBytes)
+                Log("URTI live: geometry cache: %llu MB instead of %llu (video memory free: %llu MB of a %llu MB budget)",
+                    (unsigned long long)(cap / 1048576), (unsigned long long)(live.geoPoolBytes / 1048576), (unsigned long long)(free / 1048576),
+                    (unsigned long long)(local.Budget / 1048576)),
+                    live.geoPoolBytes = cap & ~uint64_t(65535);
+        }
         live.geoPool = UavBuffer(g.device, live.geoPoolBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
         live.geoView = UavBuffer(g.device, uint64_t(kLiveGeoFrameVerts) * 12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         live.geoScratch = UavBuffer(g.device, kLiveGeoScratchBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

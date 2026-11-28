@@ -25,6 +25,7 @@
 #include <reshade.hpp>
 
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -54,6 +55,7 @@
 #if URTI_NRD
 // NRD and NRI (NVIDIA): headers at global scope, the integration code is in urti_nrd.inl
 #include <windows.h>
+#include <psapi.h>
 #include <dbghelp.h>
 #include <NRD.h>
 #include <NRI.h>
@@ -957,11 +959,12 @@ bool InitResources(ID3D12Device* device)
     g.so = MakeBuffer(device, kSoBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_STREAM_OUT);
     g.counters = MakeBuffer(device, kMaxDraws * 8ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_STREAM_OUT);
     g.zeros = MakeBuffer(device, kMaxDraws * 8ull, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    g.soReadback = MakeBuffer(device, kSoBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    // (g.soReadback, 512 MB of system memory: made for a capture only, released after it; kept for good it was half a
+    // gigabyte of RAM for the game's whole session)
     g.counterReadback = MakeBuffer(device, kMaxDraws * 8ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     g.marks = MakeBuffer(device, kMaxDraws * 16ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     g.marksReadback = MakeBuffer(device, kMaxDraws * 16ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!g.so || !g.counters || !g.zeros || !g.soReadback || !g.counterReadback || !g.marks || !g.marksReadback)
+    if (!g.so || !g.counters || !g.zeros || !g.counterReadback || !g.marks || !g.marksReadback)
         return false;
     void* p = nullptr;
     if (FAILED(g.zeros->Map(0, nullptr, &p)))
@@ -976,6 +979,37 @@ bool InitResources(ID3D12Device* device)
     g.draws.resize(kMaxDraws);
     g.device = device;
     return true;
+}
+
+// memory of the game's process (RAM committed, and the part in physical memory) and of its GPU (video memory in use
+// against the budget Windows gives it, and what spilled into system memory): every 300 presents, to tell a leak (growing
+// with time) from a fixed reserve that is too big for a game that already fills its video memory
+bool GpuMemory(DXGI_QUERY_VIDEO_MEMORY_INFO& local, DXGI_QUERY_VIDEO_MEMORY_INFO& nonLocal)
+{
+    local = {}, nonLocal = {};
+    if (!g.device)
+        return false;
+    static ComPtr<IDXGIAdapter3> adapter;
+    if (!adapter)
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+            factory->EnumAdapterByLuid(g.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+    }
+    return adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+           SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal));
+}
+
+void LogMemory()
+{
+    PROCESS_MEMORY_COUNTERS_EX pm = {};
+    pm.cb = sizeof(pm);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm));
+    DXGI_QUERY_VIDEO_MEMORY_INFO local, nonLocal;
+    GpuMemory(local, nonLocal);
+    const double mb = 1048576.0;
+    Log("URTI memory: process %.0f MB committed (%.0f MB in RAM); GPU %.0f MB in use of a %.0f MB budget, %.0f MB in system memory",
+        pm.PrivateUsage / mb, pm.WorkingSetSize / mb, local.CurrentUsage / mb, local.Budget / mb, nonLocal.CurrentUsage / mb);
 }
 
 bool OurDevice(device* dev)
@@ -2256,7 +2290,7 @@ void FinishCalibration()
     const uint8_t* soData = nullptr;
     const uint32_t* counterData = nullptr;
     const uint64_t* marks = nullptr;
-    if (SUCCEEDED(g.soReadback->Map(0, nullptr, (void**)&soData)) && SUCCEEDED(g.counterReadback->Map(0, nullptr, (void**)&counterData)) &&
+    if (g.soReadback && SUCCEEDED(g.soReadback->Map(0, nullptr, (void**)&soData)) && SUCCEEDED(g.counterReadback->Map(0, nullptr, (void**)&counterData)) &&
         SUCCEEDED(g.marksReadback->Map(0, nullptr, (void**)&marks)) && soData && counterData && marks)
         Calibrate(soData, counterData, marks);
     if (soData)
@@ -2266,6 +2300,7 @@ void FinishCalibration()
     if (marks)
         g.marksReadback->Unmap(0, nullptr);
     g.liveCalibration = false;
+    g.soReadback.Reset(); // (the GPU is done with it: the calibration read it)
 }
 
 void Finish(ID3D12CommandQueue* q)
@@ -2277,7 +2312,8 @@ void Finish(ID3D12CommandQueue* q)
     const uint8_t* soData = nullptr;
     const uint32_t* counterData = nullptr;
     const uint8_t* depthData = nullptr;
-    g.soReadback->Map(0, nullptr, (void**)&soData);
+    if (g.soReadback)
+        g.soReadback->Map(0, nullptr, (void**)&soData);
     g.counterReadback->Map(0, nullptr, (void**)&counterData);
     if (g.depthCopied && g.depthReadback && SUCCEEDED(g.depthReadback->Map(0, nullptr, (void**)&depthData)) && soData && counterData)
     {
@@ -2303,6 +2339,7 @@ void Finish(ID3D12CommandQueue* q)
     if (counterData)
         g.counterReadback->Unmap(0, nullptr);
     g.depthReadback.Reset();
+    g.soReadback.Reset();
     g.captureIndex++;
 }
 
@@ -2423,6 +2460,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
                 bits[k] = (g_diagPattern >> (63 - k)) & 1 ? '1' : '0', bbBits[k] = (g_diagBbPattern >> (63 - k)) & 1 ? '1' : '0';
             Log("URTI live: presents per queue:%s; draws executed per queue:%s; sequence (draws executed) %s; sequence (image drawn by "
                 "the game) %s; draws ignored (executed too late) %u", text, exec, bits, bbBits, g_liveStaleDraws);
+            LogMemory();
             Log("URTI live: main screen, ignored over 300 presents: %llu transparent draws (%llu vertices, the biggest %llu), "
                 "%llu tessellated draws (%llu vertices)", (unsigned long long)g_diagTranspDraws, (unsigned long long)g_diagTranspVerts,
                 (unsigned long long)g_diagTranspMax, (unsigned long long)g_diagTessDraws, (unsigned long long)g_diagTessVerts);
@@ -2632,7 +2670,9 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
         BeginList();
         Transition(g.list.Get(), g.so.Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
         Transition(g.list.Get(), g.counters.Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if (used)
+        if (!g.soReadback)
+            g.soReadback = MakeBuffer(g.device, kSoBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (used && g.soReadback)
             g.list->CopyBufferRegion(g.soReadback.Get(), 0, g.so.Get(), 0, used);
         g.list->CopyBufferRegion(g.counterReadback.Get(), 0, g.counters.Get(), 0, kMaxDraws * 8ull);
         Transition(g.list.Get(), g.marks.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
