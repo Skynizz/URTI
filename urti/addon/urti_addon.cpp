@@ -2449,8 +2449,17 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const GbufferSet* best = nullptr;
+        // Unreal Engine profile: its G-buffer has four targets or more, the second in R10G10B10A2 (GBufferA, normals); its decal
+        // buffer (three B8G8R8A8 targets) sometimes gets more draws and must not win
+        auto unrealLayout = [](const GbufferSet& set) {
+            if (set.count < 4 || !set.targets[1])
+                return false;
+            const DXGI_FORMAT f = reinterpret_cast<ID3D12Resource*>(set.targets[1])->GetDesc().Format;
+            return f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        };
+        const bool unreal = g_engine.load() == Engine::unreal;
         for (const auto& [key, set] : g_gbufferSets)
-            if (set.draws && (!best || set.draws > best->draws))
+            if (set.draws && (!unreal || unrealLayout(set)) && (!best || set.draws > best->draws))
                 best = &set;
         if (best && (best->targets[0] != g_liveGbuffer[0] || best->count != g_liveGbufferCount))
         {

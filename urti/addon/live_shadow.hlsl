@@ -102,6 +102,8 @@ float3 GNormal(int2 t, uint signs)
         if (n.z < 0)
             n.xy = (1.0 - abs(n.yx)) * float2(n.x >= 0 ? 1.0 : -1.0, n.y >= 0 ? 1.0 : -1.0);
     }
+    else if (enc == 3) // Unreal: world space, RGB10
+        n = float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0;
     else
         n = float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0 * 2.0 - 1.0;
     if (signs & 1)
@@ -119,7 +121,7 @@ float3 GNormal(int2 t, uint signs)
 float3 GNormalCam(int2 t)
 {
     float3 n = GNormal(int2(t), (gnMode >> 8) & 7);
-    if ((gnMode & 3) == 2)
+    if ((gnMode & 3) >= 2)
     {
         if (sunBuf.Load(2092) == 0)
             return 0;
@@ -668,7 +670,7 @@ void main(uint2 id : SV_DispatchThreadID)
         // height in the sky. The world's up comes from the camera orientation (Red Dead: world normals, live_rotfit); unknown: no long rays
         float skyOcc = 0, skyW = 0;
         float3 upCam = 0;
-        if ((gnMode & 3) == 2 && sunBuf.Load(2092) != 0)
+        if ((gnMode & 3) >= 2 && sunBuf.Load(2092) != 0)
             upCam = float3(asfloat(sunBuf.Load(2056)), asfloat(sunBuf.Load(2068)), asfloat(sunBuf.Load(2080)));
         if (skyAmount > 0 && skyRange > aoRadius && !rough && dot(upCam, upCam) > 0.5 && DepthContinuous(int2(id), p3, 6)) // (large surfaces: not a branch in the wind)
         {

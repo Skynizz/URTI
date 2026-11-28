@@ -573,6 +573,7 @@ struct LiveState
     uint32_t traceWidth[3] = {};
     // hot reload: settings (urti.ini) and shaders (urti_shaders\*.cso), without restarting the game
     FILETIME iniTime = {}, shaderTime[7] = {};
+    int iniEngine = -1; // engine the settings were read for (an engine profile changes the defaults: read again once it is known)
     std::vector<ComPtr<ID3D12PipelineState>> retiredPso[3];
     uint64_t atlasBytes = 0;
     uint32_t atlasPitch = 0;
@@ -1161,6 +1162,8 @@ void LiveHotReload(ID3D12Device* device)
     if (live.frame % 30 != 0)
         return;
     const std::string ini = g_dir + "\\urti.ini";
+    if (int(g_engine.load()) != live.iniEngine)
+        live.iniTime = {}, live.iniEngine = int(g_engine.load());
     if (const FILETIME t = FileTime(ini); Newer(t, live.iniTime))
     {
         const bool first = live.iniTime.dwLowDateTime == 0 && live.iniTime.dwHighDateTime == 0;
@@ -1175,6 +1178,13 @@ void LiveHotReload(ID3D12Device* device)
             float zone[4] = {};
             bool traceIni = false;
             float frameSyncIni = 1, reflectUpIni = 1, hudlessIni = 1, fgShiftIni = 0.5f, geoNewIni = 300000, geoRefreshIni = 100000, aoBoostIni = 0, slowRaysIni = 0, reflMsIni = 3.5f, reflectAllIni = 0, reflStatsIni = 0, waterBaseIni = 0, waterGainIni = 1.5f, radIni = 1, radVoxelIni = 0.005f, lagIni = 1, lagBiasIni = 0, reflFullIni = 1, denoiseLenIni = 1, reflSoftIni = 1.0f, reflSpatialIni = 0.5f, reflCoherentIni = 1, geoProbeIni = 2000000, sunEighthIni = 0, denoiseFarIni = 1, gnSlotIni = -1, gnModeIni = 0, gnSignsIni = 0, gnUseIni = 0, gnCompareIni = 1, gnReflectIni = 1, tessIni = 0, aoMotionIni = 1, dualIni = 1, ignIni = 1, sunRayIni = 1, fovForceIni = 0, skyIni = 0.7f, skyRangeIni = 16.0f, glossMinIni = 0.0f, glossIni = 1.0f;
+            // engine profile (Unreal Engine, verified on Unreal Engine 5): its G-buffer is always laid out the same way. Target 1
+            // GBufferA, world-space normals in R10G10B10A2 (encoding 3); target 2 GBufferB, B8G8R8A8: metallic, specular,
+            // roughness, shading model, so in memory roughness is byte 0 (channel 0, inverted into smoothness). Lines of
+            // urti.ini still override these defaults
+            const bool unreal = g_engine.load() == Engine::unreal;
+            if (unreal)
+                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0;
             char line[256];
             while (std::fgets(line, sizeof(line), f))
             {
@@ -1236,7 +1246,7 @@ void LiveHotReload(ID3D12Device* device)
             live.geoProbe = uint64_t(std::clamp(geoProbeIni, 0.0f, 8000000.0f));
             live.sunEighth = sunEighthIni != 0;
             live.denoiseFarSkip = denoiseFarIni != 0;
-            live.gnSlot = int(gnSlotIni), live.gnMode = uint32_t(std::clamp(gnModeIni, 0.0f, 2.0f)), live.gnSigns = uint32_t(gnSignsIni) & 7;
+            live.gnSlot = int(gnSlotIni), live.gnMode = uint32_t(std::clamp(gnModeIni, 0.0f, 3.0f)), live.gnSigns = uint32_t(gnSignsIni) & 7;
             live.gnUse = gnUseIni != 0, live.gnCompare = gnCompareIni != 0, live.gnReflect = gnReflectIni != 0;
             live.skyAmount = std::clamp(skyIni, 0.0f, 1.0f), live.skyRange = std::clamp(skyRangeIni, 1.0f, 40.0f);
             live.aoMotionFull = aoMotionIni != 0, live.denoiseDual = dualIni != 0, live.aoIgn = ignIni != 0, live.aoSunRay = sunRayIni != 0;
@@ -2504,7 +2514,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
     // sun-tracking summary, read three frames later
     if (const float* r = nullptr; live.sunReadback[live.frame % 3] && SUCCEEDED(live.sunReadback[live.frame % 3]->Map(0, nullptr, (void**)&r)) && r)
     {
-        if ((live.gnMode & 3) == 2)
+        if ((live.gnMode & 3) >= 2)
         {
             const float* o = r + 2048 / 4;
             const uint32_t* u = reinterpret_cast<const uint32_t*>(o);
@@ -4080,7 +4090,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
     if (gnNow && !live.frameSync)
         Transition(list.Get(), gnNow, D3D12_RESOURCE_STATE_COPY_DEST, srv);
     const bool gnStatsNow = gnNow && live.gnCompare;
-    const bool gnRotNow = gnNow && (live.gnMode & 3) == 2 && live.rotfitPso;
+    const bool gnRotNow = gnNow && (live.gnMode & 3) >= 2 && live.rotfitPso;
     if ((gnStatsNow || gnRotNow) && !live.gnStats)
     {
         live.gnStats = UavBuffer(g.device, 128, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -4517,7 +4527,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
                      d24 ? 1u : 0u, live.reflChannel, smoothMinEffective, 0.002f, (material ? 1u : 0u) | (live.reflInvert ? 2u : 0u) | (live.reflEverywhere ? 4u : 0u) | (live.debugView == 7 ? 8u : 0u) |
                      (live.debugView == 4 || live.debugReflect == 1 ? 16u : 0u) | (live.alphaScreen ? 32u : 0u) | (surfRead ? 64u : 0u) |
                          (live.transpBuilt ? 256u : 0u) | (live.reflectDiag ? 256u << live.reflectDiag : 0u) | (trueCam && live.worldUpKnown && live.reflectUp ? 8192u : 0u) | (geoColorsRead ? 16384u : 0u) | (live.slowRays ? 32768u : 0u) |
-                         (trueCam && live.worldUpKnown && live.reflectUp && live.waterOnly ? 65536u : 0u) | (reflStatsNow ? 131072u : 0u) | (radNow ? 262144u : 0u) | (live.reflCoherent ? 524288u : 0u), live.f0, live.width * 16,
+                         (trueCam && live.worldUpKnown && live.reflectUp && live.waterOnly ? 65536u : 0u) | (reflStatsNow ? 131072u : 0u) | (radNow ? 262144u : 0u) | (live.reflCoherent ? 524288u : 0u) |
+                         (g_engine.load() == Engine::unreal ? 1048576u : 0u), live.f0, live.width * 16,
                      uint32_t(tableNow.size()), live.anchorAlpha > 0 && live.viewPrev && live.prevValid && !radNow ? 1u : 0u, uint32_t(live.capacity),
                      surfRead ? uint32_t(live.surfTriangles) : 0u, { live.worldUp[0], live.worldUp[1], live.worldUp[2] },
                      live.reflStrideNow | (live.reflHopsNow << 4) | (uint32_t(live.frame) << 8), live.reflTMaxNow,

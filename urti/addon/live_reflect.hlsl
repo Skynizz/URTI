@@ -47,7 +47,8 @@ cbuffer Constants : register(b0)
     uint flags;        // 1 material read, 2 invert the channel (roughness instead of smoothness), 4 everything is smooth (check),
                        // 8 diagnostic: normalised hit distance; 16 diagnostic: smoothness;
                        // 32: holes of cut-out cards (seen through on screen) let the ray through;
-                       // 64: surface cache readable; 256: layer of flat transparent surfaces (water, glass)
+                       // 64: surface cache readable; 256: layer of flat transparent surfaces (water, glass);
+                       // 1048576: Unreal Engine G-buffer (no Red Dead material kinds)
                        // (otherwise the 4th component is the hit distance, 1e4 for the sky)
     float f0;          // reflectance at normal incidence (dielectric ~0.04)
     uint reflectPitch;
@@ -58,7 +59,7 @@ cbuffer Constants : register(b0)
     float3 worldUp;       // flags 8192: the world's up in this frame's camera space (exact normal of water)
     uint budget;          // time budget (add-on): bits 0 to 3 one pixel in 1, 2 or 4 gets a ray, bits 4 to 7 hops from hole to hole, bits 8 and up frame number
     float tMaxNow;        // range of reflected rays (metres)
-    uint gnInfo;          // G-buffer normals: bits 0-1 encoding (1 octahedral RG16, 2 world RGB8), 2-4 flipped signs, 5 use them, 16-31 row pitch;
+    uint gnInfo;          // G-buffer normals: bits 0-1 encoding (1 octahedral RG16, 2 world RGB8, 3 world RGB10: Unreal), 2-4 flipped signs, 5 use them, 16-31 row pitch;
                           // glossy reflections: bits 6-12 minimum smoothness (× 127), bits 13-15 strength (× 7)
 };
 
@@ -70,10 +71,11 @@ ByteAddressBuffer gnormal : register(t14);
 float3 GNormalRaw(int2 t)
 {
     const uint enc = gnInfo & 3, pitch = gnInfo >> 16;
-    if (enc != 2 || pitch == 0)
+    if (enc < 2 || pitch == 0)
         return 0;
     const uint v = gnormal.Load(t.y * pitch + t.x * 4);
-    float3 n = float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0 * 2.0 - 1.0;
+    float3 n = enc == 3 ? float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0
+                        : float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0 * 2.0 - 1.0;
     const uint signs = (gnInfo >> 2) & 7;
     if (signs & 1)
         n.x = -n.x;
@@ -99,6 +101,8 @@ float3 GNormalAt(int2 t)
         if (n.z < 0)
             n.xy = (1.0 - abs(n.yx)) * float2(n.x >= 0 ? 1.0 : -1.0, n.y >= 0 ? 1.0 : -1.0);
     }
+    else if (enc == 3)
+        n = float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0;
     else
         n = float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0 * 2.0 - 1.0;
     const uint signs = (gnInfo >> 2) & 7;
@@ -108,7 +112,7 @@ float3 GNormalAt(int2 t)
         n.y = -n.y;
     if (signs & 4)
         n.z = -n.z;
-    if (enc == 2)
+    if (enc >= 2)
     {
         if (sunBuf.Load(2092) == 0)
             return 0;
@@ -339,7 +343,7 @@ float Flatness(int2 t, float3 p, int k = 4)
 // material type (Red Dead: red channel of the material target; 0.2 foliage, 0.31 skin, 0.5 common); 0.5 without a material read
 float MaterialKind(int2 t)
 {
-    return (flags & 1) ? float(material.Load(t.y * materialPitch + t.x * 4) & 255) / 255.0 : 0.5;
+    return (flags & 1) && !(flags & 1048576) ? float(material.Load(t.y * materialPitch + t.x * 4) & 255) / 255.0 : 0.5;
 }
 
 float Smoothness(int2 t)
