@@ -25,9 +25,9 @@
 uint32_t g_injMode = 0; // 0 off, 1 test, 2 composite
 float g_injMvScale[2] = { 1.0f, 1.0f };
 uint32_t g_injFlags = 0; // inject_flags=: 8 surface cache colours in reflections, 16 URTI's layers only (red mask, green reflection weight, blue bounce)
-float g_injOcclusion = 1.0f, g_injRefl = 0.0f; // inject_occlusion=, inject_refl=: multipliers of the shadow / occlusion and of the reflections
+float g_injOcclusion = 0.0f, g_injRefl = 0.0f; // (URTI's own rays: they see Unreal's characters only, and their shadows jumped) // inject_occlusion=, inject_refl=: multipliers of the shadow / occlusion and of the reflections
 float g_injDarkMax = 0.5f;                      // inject_dark_max=: the most light the shadow / occlusion may remove
-float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 15.0f, 60.0f }; // inject_ao=, inject_ao_radius= (m), inject_ao_fade=start,end (m): occlusion from the depth
+float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 10.0f, 35.0f }; // inject_ao=, inject_ao_radius= (m), inject_ao_fade=start,end (m): occlusion from the depth
 float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: reflections traced in the depth (strength, roughest surface reflecting)
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
@@ -725,7 +725,7 @@ void InjReadIni(bool first)
     seen = a.ftLastWriteTime;
     uint32_t flags = 0;
     // (inject_refl: URTI's own ray traced reflections, 0 by default: its rays see the characters only in Unreal Engine 5)
-    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 15.0f, 60.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
+    float mv[2] = { 1.0f, 1.0f }, occ = 0.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 10.0f, 35.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
           worldDist = 150.0f;
     bool world = false, frameCam = false;
     bool off = false, mvGiven = false;
