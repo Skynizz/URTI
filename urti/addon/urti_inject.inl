@@ -36,6 +36,9 @@ std::atomic<bool> g_injUserOn{ true };
 // was shifted
 uint32_t g_injLastPresent = 0;
 std::atomic<uint64_t> g_injStale{ 0 };
+// why the passes from the depth ran or not (counted per injection with the composite on)
+std::atomic<uint64_t> g_injDepthUsed{ 0 }, g_injSsrUsed{ 0 }, g_injNoDepthMark{ 0 }, g_injNoCam{ 0 }, g_injDepthSize{ 0 }, g_injNoMaterial{ 0 }, g_injNoNormals{ 0 },
+    g_injGbufSize{ 0 };
 // These five are read again while the game runs (urti.ini checked every 60 presents): tuned on a still image, without restarting
 std::mutex g_injMutex;
 struct InjMark
@@ -407,7 +410,11 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             // 1b. this frame's depth (its depth plane: occlusion from the depth, everything on screen, Nanite's scenery included)
             bool depthOk = false;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT dfp = {};
-            if (ID3D12Resource* depth = reinterpret_cast<ID3D12Resource*>(mark.depth); depth && camOk && g_injAo > 0)
+            if (!mark.depth)
+                g_injNoDepthMark++;
+            else if (!camOk)
+                g_injNoCam++;
+            if (ID3D12Resource* depth = reinterpret_cast<ID3D12Resource*>(mark.depth); depth && camOk && (g_injAo > 0 || g_injSsr > 0))
             {
                 const D3D12_RESOURCE_DESC dd = depth->GetDesc();
                 UINT64 total = 0;
@@ -429,12 +436,25 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     g_inj.depthStateOwn = read;
                     depthOk = true;
                 }
+                else
+                    g_injDepthSize++;
             }
             // 1c. this frame's material and normals, for the reflections traced in the depth
             const bool ssrOk = depthOk && g_injSsr > 0 && in.menuRefl && in.material && in.gnormal && in.matWidth == rd.Width && in.matHeight >= rd.Height &&
                                in.gnWidth == rd.Width && in.gnHeight >= rd.Height && g_injPresent.load() <= in.present + 8;
+            if (depthOk)
+            {
+                g_injDepthUsed++;
+                if (!in.material)
+                    g_injNoMaterial++;
+                else if (!in.gnormal)
+                    g_injNoNormals++;
+                else if (!ssrOk)
+                    g_injGbufSize++;
+            }
             if (ssrOk)
             {
+                g_injSsrUsed++;
                 InjTransition(l, in.material.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
                 InjTransition(l, in.gnormal.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
             }
@@ -631,6 +651,11 @@ void InjPresent(swapchain* swap)
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
+    if (p % 600 == 0)
+        Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
+            "reflections: no material copy %llu, no normals copy %llu, another size or old %llu",
+            (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
+            (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
