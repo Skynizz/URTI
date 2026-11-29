@@ -167,7 +167,8 @@ float4 TraceReflection(int2 p, float3 P, float3 N, float rough, float noise, out
 {
     const float3 V = normalize(P);
     // half vector drawn around the normal (GGX, alpha = roughness squared)
-    const float a = rough * rough;
+    // (half the lobe's width: the upscaler and URTI's history average fewer directions, armour and metal reflections were noisy)
+    const float a = rough * rough * 0.5;
     const float u1 = frac(noise * 1.618034), u2 = frac(noise * 2.718282 + 0.31);
     const float cosT = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1)), sinT = sqrt(1.0 - cosT * cosT), ph = 6.2831853 * u2;
     const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -460,7 +461,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
         float3 cw = cwRaw;
         float wSum = wRaw;
         if (histOk)
-            cw = lerp(hCW, cwRaw, 0.2), wSum = lerp(hW, wRaw, 0.2);
+            cw = lerp(hCW, cwRaw, 0.12), wSum = lerp(hW, wRaw, 0.12);
         if (wSum > 1e-4)
             c = lerp(c, cw / wSum, saturate(wSum));
         layers.g = max(layers.g, wSum);

@@ -396,7 +396,9 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     GameCamera cam = CamGet(g_camSerial.load(std::memory_order_acquire));
     // (the frame's own camera only with the world map on: taken for the occlusion and the reflections from the depth, it made the
     // occlusion jump in all directions, 2026-11-29; those keep the published camera, as validated in game)
-    if (mark.hasCam && (g_injWorld || g_injFrameCam))
+    // (the frame's own camera only on request: with the world map it was taken for the occlusion too, and the occlusion jumped again
+    // every few frames, 2026-11-29; the world map's own pass takes it separately)
+    if (mark.hasCam && g_injFrameCam)
     {
         const float* mc = mark.cam;
         cam.p00 = mc[0], cam.p11 = mc[5], cam.jx = mc[8], cam.jy = mc[9], cam.a = mc[10], cam.b = mc[14];
