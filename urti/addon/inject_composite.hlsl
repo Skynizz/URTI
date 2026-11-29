@@ -305,6 +305,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
         // rain: what faces the sky gets a film of water (smoother; the steeper, the less)
         const float facingUp = saturate((dot(N, float3(worldUpX, worldUpY, worldUpZ)) - 0.6) / 0.35);
         rough = lerp(rough, min(rough, 0.08), wet * facingUp);
+        // counts on one pixel in 61 (bytes 24 on: examined, lit model, facing up, smooth enough, a reflection found; sums x 1000 of roughness and normal's up)
+        const bool counted = uint(p.x + p.y * 7) % 61 == 0;
+        if (counted)
+        {
+            mvCheck.InterlockedAdd(24, 1);
+            mvCheck.InterlockedAdd(28, model != 0 ? 1u : 0u);
+            mvCheck.InterlockedAdd(32, facingUp > 0.5 ? 1u : 0u);
+            mvCheck.InterlockedAdd(36, model != 0 && rough < roughMax ? 1u : 0u);
+            mvCheck.InterlockedAdd(44, uint(saturate(float(mv8 & 255) / 255.0) * 1000.0));
+            mvCheck.InterlockedAdd(48, uint(saturate(dot(N, float3(worldUpX, worldUpY, worldUpZ)) * 0.5 + 0.5) * 1000.0));
+        }
         if (flags & 256)
             return float4(rough, metal, model / 15.0, 1);
         if (flags & 512)
@@ -313,6 +324,8 @@ float4 ps(float4 position : SV_Position) : SV_Target
         {
             const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
             const float4 hit = TraceReflection(p, P, N, rough, noise);
+            if (counted && hit.w > 0)
+                mvCheck.InterlockedAdd(40, 1);
             if (flags & 1024)
                 return float4(1, hit.w, 0, 1);
             if (hit.w > 0)

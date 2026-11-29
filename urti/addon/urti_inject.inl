@@ -96,6 +96,8 @@ struct InjGpu
     ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3], constants[3];
     bool mvReadbackFull[3] = {};
     uint64_t mvSums[6] = {}; // accumulated over the frames where the camera moves
+    uint64_t ssrSums[7] = {};
+    uint32_t ssrFrames = 0;
     uint32_t mvFrames = 0;
 } g_inj;
 bool g_injMvFromIni = false; // inject_mv= given: no automatic choice
@@ -298,10 +300,22 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     {
         g_inj.mvReadbackFull[k] = false;
         const uint32_t* v = nullptr;
-        const D3D12_RANGE range = { 0, 24 };
+        const D3D12_RANGE range = { 0, 52 };
         if (SUCCEEDED(g_inj.mvReadback[k]->Map(0, &range, (void**)&v)) && v)
         {
             // only frames where the camera moves tell the conventions apart: there, the previous colour without motion differs
+            // reflections from the depth: counted every frame
+            for (int i = 6; i < 13; i++)
+                g_inj.ssrSums[i - 6] += v[i];
+            if (++g_inj.ssrFrames >= 300)
+            {
+                const double n = double(std::max<uint64_t>(g_inj.ssrSums[0], 1));
+                Log("URTI inject: reflections over 300 frames (one pixel in 61): %llu examined, %.1f %% lit models, %.1f %% facing up, %.1f %% smooth enough, %.1f %% with a reflection found; "
+                    "mean roughness byte %.3f, mean up of the normal %.3f",
+                    (unsigned long long)g_inj.ssrSums[0], 100.0 * g_inj.ssrSums[1] / n, 100.0 * g_inj.ssrSums[2] / n, 100.0 * g_inj.ssrSums[3] / n, 100.0 * g_inj.ssrSums[4] / n,
+                    g_inj.ssrSums[5] / n / 1000.0, g_inj.ssrSums[6] / n / 1000.0 * 2.0 - 1.0);
+                std::memset(g_inj.ssrSums, 0, sizeof(g_inj.ssrSums)), g_inj.ssrFrames = 0;
+            }
             if (v[5] > 100 && v[0] > v[5] * 20)
             {
                 for (int i = 0; i < 6; i++)
@@ -498,7 +512,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     float right[3], up[3], fwd[3], roughMax, ssrStrength, wet, worldUp[3];
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
-                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u),
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
