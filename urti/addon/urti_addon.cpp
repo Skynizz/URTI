@@ -1113,6 +1113,7 @@ void OnBindRenderTargets(command_list* cmd, uint32_t count, const resource_view*
 
 #include "urti_camscan.inl"
 #include "urti_framemap.inl"
+#include "urti_inject.inl"
 uint32_t g_liveCamSerialNow() { return g_camSerial.load(std::memory_order_acquire); }
 
 // initial state of depths (a shadow map may stay in write state without ever a barrier)
@@ -2498,6 +2499,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
     g_presentIndex.fetch_add(1, std::memory_order_relaxed);
     CamScanPresent();
     FmPresent(dev);
+    InjPresent(swap);
     if (!g.screenW)
     {
         const resource back = swap->get_current_back_buffer();
@@ -3271,6 +3273,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         }
         CamScanRegister();
         FrameMapRegister();
+        InjRegister();
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
