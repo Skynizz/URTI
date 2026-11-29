@@ -233,6 +233,10 @@ struct LiveState
     uint64_t camSeenFrame = 0;
     bool camLost = false;
     GameCamera camCur, camRef;
+    // the game's unit in metres (unit_scale=; Unreal Engine: centimetres, 0.01). Captured vertices (clip space, whose w is the depth in
+    // the game's unit), the camera's position and its depth law are multiplied by it: the rest of URTI counts in metres (ray offsets, the
+    // occlusion radius, the 20 km bound of the geometry, the reflections' depth tolerance, the world cache's cells)
+    float unitScale = 1.0f;
     double statCamTrans = 0, statCamRot = 0, statCamTransMax = 0;
     ComPtr<ID3D12Resource> camUpload[3], motionCheck;
     uint64_t geoHead = 0, geoPoolBytes = 0, geoWantBytes = 1000ull * 1048576, geoLastFlush = 0;
@@ -1157,6 +1161,7 @@ bool Newer(const FILETIME& a, const FILETIME& b) { return CompareFileTime(&a, &b
 
 // every 30 frames: urti.ini modified -> settings read again; shader recompiled in urti_shaders -> pipeline
 // recreated (the old one is released three frames later)
+void LiveGeoFlush(const char* why);
 void LiveHotReload(ID3D12Device* device)
 {
     if (live.frame % 30 != 0)
@@ -1177,7 +1182,7 @@ void LiveHotReload(ID3D12Device* device)
             float vertexBudget = 6000000, probeBudget = 250000, slotLimit = 0, uiPhoto = 1, geoIni = 1, geoMb = 1000, motionLogIni = 0, cameraIni = 1, queueSyncIni = 1, traceDraw = 0, reflectDiag = 0, depthLawFixedIni = -1; // budget: 6 M out of a slot's 8 M
             float zone[4] = {};
             bool traceIni = false;
-            float frameSyncIni = 1, reflectUpIni = 1, hudlessIni = 1, fgShiftIni = 0.5f, geoNewIni = 300000, geoRefreshIni = 100000, aoBoostIni = 0, slowRaysIni = 0, reflMsIni = 3.5f, reflectAllIni = 0, reflStatsIni = 0, waterBaseIni = 0, waterGainIni = 1.5f, radIni = 1, radVoxelIni = 0.005f, lagIni = 1, lagBiasIni = 0, reflFullIni = 1, denoiseLenIni = 1, reflSoftIni = 1.0f, reflSpatialIni = 0.5f, reflCoherentIni = 1, geoProbeIni = 2000000, sunEighthIni = 0, denoiseFarIni = 1, gnSlotIni = -1, gnModeIni = 0, gnSignsIni = 0, gnUseIni = 0, gnCompareIni = 1, gnReflectIni = 1, tessIni = 0, aoMotionIni = 1, dualIni = 1, ignIni = 1, sunRayIni = 1, fovForceIni = 0, skyIni = 0.7f, skyRangeIni = 16.0f, glossMinIni = 0.0f, glossIni = 1.0f;
+            float frameSyncIni = 1, reflectUpIni = 1, hudlessIni = 1, fgShiftIni = 0.5f, geoNewIni = 300000, geoRefreshIni = 100000, aoBoostIni = 0, slowRaysIni = 0, reflMsIni = 3.5f, reflectAllIni = 0, reflStatsIni = 0, waterBaseIni = 0, waterGainIni = 1.5f, radIni = 1, radVoxelIni = 0.005f, lagIni = 1, lagBiasIni = 0, reflFullIni = 1, denoiseLenIni = 1, reflSoftIni = 1.0f, reflSpatialIni = 0.5f, reflCoherentIni = 1, geoProbeIni = 2000000, sunEighthIni = 0, denoiseFarIni = 1, gnSlotIni = -1, gnModeIni = 0, gnSignsIni = 0, gnUseIni = 0, gnCompareIni = 1, gnReflectIni = 1, tessIni = 0, aoMotionIni = 1, dualIni = 1, ignIni = 1, sunRayIni = 1, fovForceIni = 0, skyIni = 0.7f, skyRangeIni = 16.0f, glossMinIni = 0.0f, glossIni = 1.0f, unitScaleIni = 1.0f;
             // engine profile (Unreal Engine, verified on Unreal Engine 5): its G-buffer is always laid out the same way. Target 1
             // GBufferA, world-space normals in R10G10B10A2 (encoding 3); target 2 GBufferB, B8G8R8A8: metallic, specular,
             // roughness, shading model, so in memory roughness is byte 0 (channel 0, inverted into smoothness). Lines of
@@ -1187,7 +1192,7 @@ void LiveHotReload(ID3D12Device* device)
             // queue on those queues closed a loop (each queue waiting on the other), the GPU stopped without being reset and
             // the game, without frames, closed itself ("the application has been suspended", Dawnwalker, 2026-11-28)
             if (unreal)
-                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0, queueSyncIni = 0;
+                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0, queueSyncIni = 0, unitScaleIni = 0.01f;
             char line[256];
             while (std::fgets(line, sizeof(line), f))
             {
@@ -1224,7 +1229,7 @@ void LiveHotReload(ID3D12Device* device)
                 value("reflect_up=", reflectUpIni); // 0: water normal from depth (old rule, to compare)
                 value("hudless=", hudlessIni);      // 0: without the game's image before its UI (control)
                 value("fg_shift=", fgShiftIni);     // generated frames: share of the motion (0: shadow and reflection frozen, old rule)
-                value("geo_new=", geoNewIni), value("geo_refresh=", geoRefreshIni), value("ao_boost=", aoBoostIni), value("rayons_lents=", slowRaysIni), value("refl_ms=", reflMsIni), value("reflect_all=", reflectAllIni), value("reflect_stats=", reflStatsIni), value("water_base=", waterBaseIni), value("water_gain=", waterGainIni), value("radcache=", radIni), value("rad_voxel=", radVoxelIni), value("lag=", lagIni), value("lag_bias=", lagBiasIni), value("refl_full=", reflFullIni), value("denoise_len=", denoiseLenIni), value("refl_soft=", reflSoftIni), value("refl_spatial=", reflSpatialIni), value("refl_coherent=", reflCoherentIni), value("geo_probe=", geoProbeIni), value("sun_eighth=", sunEighthIni), value("denoise_far=", denoiseFarIni), value("gnormal_slot=", gnSlotIni), value("gnormal=", gnModeIni), value("gnormal_signs=", gnSignsIni), value("gnormal_use=", gnUseIni), value("gnormal_compare=", gnCompareIni), value("gnormal_reflect=", gnReflectIni), value("ao_sky=", skyIni), value("ao_sky_range=", skyRangeIni), value("gloss_min=", glossMinIni), value("gloss=", glossIni), value("tess=", tessIni), value("ao_motion=", aoMotionIni), value("denoise_dual=", dualIni), value("ao_ign=", ignIni), value("ao_sunray=", sunRayIni), value("fov_force=", fovForceIni);
+                value("geo_new=", geoNewIni), value("geo_refresh=", geoRefreshIni), value("ao_boost=", aoBoostIni), value("rayons_lents=", slowRaysIni), value("refl_ms=", reflMsIni), value("reflect_all=", reflectAllIni), value("reflect_stats=", reflStatsIni), value("water_base=", waterBaseIni), value("water_gain=", waterGainIni), value("radcache=", radIni), value("rad_voxel=", radVoxelIni), value("lag=", lagIni), value("lag_bias=", lagBiasIni), value("refl_full=", reflFullIni), value("denoise_len=", denoiseLenIni), value("refl_soft=", reflSoftIni), value("refl_spatial=", reflSpatialIni), value("refl_coherent=", reflCoherentIni), value("geo_probe=", geoProbeIni), value("sun_eighth=", sunEighthIni), value("denoise_far=", denoiseFarIni), value("gnormal_slot=", gnSlotIni), value("gnormal=", gnModeIni), value("gnormal_signs=", gnSignsIni), value("gnormal_use=", gnUseIni), value("gnormal_compare=", gnCompareIni), value("gnormal_reflect=", gnReflectIni), value("ao_sky=", skyIni), value("ao_sky_range=", skyRangeIni), value("gloss_min=", glossMinIni), value("gloss=", glossIni), value("tess=", tessIni), value("ao_motion=", aoMotionIni), value("denoise_dual=", dualIni), value("ao_ign=", ignIni), value("ao_sunray=", sunRayIni), value("fov_force=", fovForceIni), value("unit_scale=", unitScaleIni);
                 if (l.rfind("frame_trace=", 0) == 0)
                     traceIni = ft != 0;
                 if (l.rfind("jitter_log=", 0) == 0)
@@ -1262,9 +1267,15 @@ void LiveHotReload(ID3D12Device* device)
                 Log("URTI live: field of view imposed: %.1f°", live.fovForce);
             }
             live.glossMin = std::clamp(glossMinIni, 0.0f, 0.95f), live.glossAmount = std::clamp(glossIni, 0.0f, 1.0f);
+            if (const float scale = std::clamp(unitScaleIni, 0.001f, 100.0f); scale != live.unitScale)
+            {
+                Log("URTI live: game unit %.4g m", scale);
+                live.unitScale = scale;
+                LiveGeoFlush("game unit changed");
+            }
             g_liveTraceOn = traceIni;
             // (with the game's camera only: otherwise nothing changes)
-            live.frameSync = frameSyncIni != 0 && g_camCbvSize != 0;
+            live.frameSync = frameSyncIni != 0 && CamReaderOn();
             g_liveFrameSync = live.frameSync;
             live.iniCombine = int(combine); // -1: the mode comes from the ReShade menu (UrtiMode)
             g_liveShowMask = mask != 0, g_liveDebugGame = uint32_t(debug);
@@ -1732,6 +1743,9 @@ bool LiveCameraFrame(float* out)
     {
         live.statCamNew += live.camSerialDone ? live.camSerialNow - live.camSerialDone : 0;
         live.camCur = CamGet(live.camSerialNow), live.camSerialDone = live.camSerialNow, live.camHaveCur = true;
+        live.camCur.b *= live.unitScale;
+        for (float& v : live.camCur.pos)
+            v *= live.unitScale;
     }
     const GameCamera& c = live.camCur;
     if (!live.camHaveCur || c.p00 <= 0)
@@ -2566,7 +2580,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
                     live.verified = true;
                     // quiet check of the stored calibration. Not with the game's camera, which gives projection and depth law
                     // every frame: this full capture, at load, overwrites the stream while the game loads (GPU lost in one game)
-                    live.forceCalibration = g_camCbvSize == 0;
+                    live.forceCalibration = !CamReaderOn();
                 }
             }
             else
@@ -3122,9 +3136,9 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
         live.camShear[0] = camData[44], live.camShear[1] = camData[45];
     // places kept without being drawn: their vertices follow the camera (otherwise, in motion, they stayed where the camera
     // saw them at their last draw: up to three frames of motion off)
-    const struct { float p00, p11; uint32_t count, regionCount, maxPairs, heldStep, pad1, pad2; float step[12]; float shearA[2], shearB[2]; } cc = {
+    const struct { float p00, p11; uint32_t count, regionCount, maxPairs, heldStep; float unitScale; uint32_t pad2; float step[12]; float shearA[2], shearB[2]; } cc = {
         live.p00, live.p11, converted, uint32_t(tableNow.size()), live.pairsBuf && !refPose && !trueCam ? kLiveMaxMotionPairs : 0u,
-        trueCam && camData[9] * camData[9] + camData[10] * camData[10] + camData[11] * camData[11] < 900.0f ? 1u : 0u, 0, 0, // (camera cut: not moved)
+        trueCam && camData[9] * camData[9] + camData[10] * camData[10] + camData[11] * camData[11] < 900.0f ? 1u : 0u, live.unitScale, 0, // (camera cut: not moved)
         { camData[0], camData[1], camData[2], camData[9], camData[3], camData[4], camData[5], camData[10], camData[6], camData[7], camData[8], camData[11] },
         { shearPrev[0], shearPrev[1] }, { live.camShear[0], live.camShear[1] } };
     list->SetComputeRoot32BitConstants(6, 24, &cc, 0);
@@ -3192,8 +3206,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
                 list->SetComputeRootUnorderedAccessView(3, live.sentRefs->GetGPUVirtualAddress());
                 list->SetComputeRootUnorderedAccessView(4, live.pairsBuf->GetGPUVirtualAddress());
                 list->SetComputeRootUnorderedAccessView(5, live.motionBuf->GetGPUVirtualAddress());
-                const struct { float p00, p11; uint32_t count, maxPairs, identityPose, pad0, pad1, pad2; } rp = {
-                    live.p00, live.p11, uint32_t(sentTable.size()), kLiveMaxMotionPairs, live.geoResetPose ? 1u : 0u, 0, 0, 0 };
+                const struct { float p00, p11; uint32_t count, maxPairs, identityPose; float unitScale; uint32_t pad1, pad2; } rp = {
+                    live.p00, live.p11, uint32_t(sentTable.size()), kLiveMaxMotionPairs, live.geoResetPose ? 1u : 0u, live.unitScale, 0, 0 };
                 list->SetComputeRoot32BitConstants(6, 8, &rp, 0);
                 list->Dispatch(UINT(sentTable.size()), 1, 1);
             }
@@ -3283,8 +3297,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
             list->SetComputeRootShaderResourceView(3, tSrc->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(4, live.viewT->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(5, live.pairsBuf ? live.pairsBuf->GetGPUVirtualAddress() : live.viewT->GetGPUVirtualAddress());
-            const struct { float p00, p11; uint32_t count, regionCount, maxPairs, pad0, pad1, pad2; } tc = {
-                live.p00, live.p11, tCount, uint32_t(transpNow.size()), 0, 0, 0, 0 };
+            const struct { float p00, p11; uint32_t count, regionCount, maxPairs, heldStep; float unitScale; uint32_t pad2; } tc = {
+                live.p00, live.p11, tCount, uint32_t(transpNow.size()), 0, 0, live.unitScale, 0 };
             list->SetComputeRoot32BitConstants(6, 8, &tc, 0);
             list->Dispatch(UINT((tCount + 255) / 256), 1, 1);
             D3D12_RESOURCE_BARRIER vb = {};
@@ -3552,7 +3566,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
             list->SetComputeRootShaderResourceView(2, geoTable->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(3, live.geoView->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(4, live.motionBuf->GetGPUVirtualAddress());
-            const struct { float p00, p11; uint32_t count, pad; } gc = { live.p00, live.p11, uint32_t(geoRegions.size()), 0 };
+            const struct { float p00, p11; uint32_t count; float unitScale; } gc = { live.p00, live.p11, uint32_t(geoRegions.size()), live.unitScale };
             list->SetComputeRoot32BitConstants(5, 4, &gc, 0);
             list->Dispatch(UINT(geoRegions.size()), 1, 1);
             Transition(list.Get(), live.geoView.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -3603,7 +3617,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
             list->SetComputeRootShaderResourceView(1, g.counters->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(2, up->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(3, live.statsBuf->GetGPUVirtualAddress());
-            const struct { float p00, p11; uint32_t count, pad; } sc = { live.p00, live.p11, uint32_t(n), 0 };
+            const struct { float p00, p11; uint32_t count; float unitScale; } sc = { live.p00, live.p11, uint32_t(n), live.unitScale };
             list->SetComputeRoot32BitConstants(4, 4, &sc, 0);
             list->Dispatch(UINT(n), 1, 1);
             Transition(list.Get(), live.statsBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3667,7 +3681,7 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
                 list->SetComputeRootShaderResourceView(1, g.counters->GetGPUVirtualAddress());
                 list->SetComputeRootShaderResourceView(2, smallBuf->GetGPUVirtualAddress());
                 list->SetComputeRootUnorderedAccessView(3, live.objPlanes->GetGPUVirtualAddress());
-                const struct { float p00, p11; uint32_t count, pad; } oc = { live.p00, live.p11, uint32_t(smallObjs.size()), 0 };
+                const struct { float p00, p11; uint32_t count; float unitScale; } oc = { live.p00, live.p11, uint32_t(smallObjs.size()), live.unitScale };
                 list->SetComputeRoot32BitConstants(4, 4, &oc, 0);
                 list->Dispatch(UINT(smallObjs.size()), 1, 1);
                 Transition(list.Get(), live.objPlanes.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3826,7 +3840,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
         list->SetComputeRootShaderResourceView(1, g.counters->GetGPUVirtualAddress());
         list->SetComputeRootShaderResourceView(2, fitBuf->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(3, live.sunBuf->GetGPUVirtualAddress());
-        const uint32_t dc[4] = { uint32_t(fitNow.size()), fitEnd, 0, 0 };
+        uint32_t dc[4] = { uint32_t(fitNow.size()), fitEnd, 0, 0 };
+        std::memcpy(&dc[2], &live.unitScale, 4);
         list->SetComputeRoot32BitConstants(4, 4, dc, 0);
         list->Dispatch(1, 1, 1);
     }

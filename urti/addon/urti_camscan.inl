@@ -363,6 +363,175 @@ void CamReaderInstall(void* device)
         PatchVtable(device, 17, reinterpret_cast<void*>(&HookCreateCbv), reinterpret_cast<void**>(&g_createCbv), "CreateConstantBufferView");
 }
 
+// Unreal Engine's camera: its View uniform buffer (FViewUniformShaderParameters), bound directly to the root by almost
+// every pass, once per frame (Dawnwalker, Unreal Engine 5, study of 2026-11-29: in 40 root parameters of graphics and compute
+// pipelines, 90 bindings in 90 presents). Matrices row by row for row vectors (clip = position * matrix):
+//   +192 TranslatedWorldToView, +256 ViewToTranslatedWorld (rows: right, up, forward; no translation, the translated world is centred on the camera),
+//   +448 ViewToClip, reverse-Z and infinite: (p00 0 0 0) (0 p11 0 0) (jx jy 0 1) (0 0 near 0), jx, jy: the sub-pixel jitter;
+//   +1152 ViewOriginHigh, then ViewForward, ViewUp, ViewRight (+1168, +1184, +1200); +1344 PreViewTranslationHigh = -ViewOriginHigh,
+//   +1360 PreViewTranslationLow = -ViewOriginLow (the world position is the sum of high and low, in centimetres).
+// The places differ between versions of the engine: learnt on the first buffer that has the projection, an orthonormal
+// matrix whose rows come back further on as forward, up and right (the camera's axes), the position just before them and its negation further on.
+// Given as URTI's camera (projection by columns, camera -> world by columns) in the game's units: x = right, y = up, depth along forward
+// (Unreal's world is left-handed: kept as it is, URTI only uses poses relative to one another, and the G-buffer's world normals are in that same world)
+std::atomic<uint32_t> g_ueProj{ 0 }, g_ueRot{ 0 }, g_ueHigh{ 0 }, g_ueNegHigh{ 0 }; // places in the buffer (0: not learnt yet)
+std::atomic<uint32_t> g_ueLearnBudget{ 0 };
+std::atomic<uint64_t> g_ueReads{ 0 }, g_ueAccepted{ 0 }, g_ueNoJitter{ 0 };
+std::atomic<uint32_t> g_uePresent{ 0 }, g_ueLogLeft{ 0 }; // views logged one by one over two presents, now and then (which views are jittered)
+std::mutex g_ueVaMutex;
+uint64_t g_ueVaSeen[8] = {};
+uint32_t g_ueVaNext = 0;
+
+bool UeProjection(const float* m)
+{
+    constexpr float kZero = 1e-5f;
+    const float p00 = m[0], p11 = m[5];
+    return p00 > 0.3f && p00 < 8.0f && p11 > 0.3f && p11 < 8.0f && p11 / p00 > 1.2f && p11 / p00 < 3.8f && std::fabs(m[1]) < kZero && std::fabs(m[2]) < kZero &&
+           std::fabs(m[3]) < kZero && std::fabs(m[4]) < kZero && std::fabs(m[6]) < kZero && std::fabs(m[7]) < kZero && std::fabs(m[10]) < 1e-3f && m[11] == 1.0f &&
+           std::fabs(m[12]) < kZero && std::fabs(m[13]) < kZero && m[14] > 0.0f && m[14] < 1000.0f && std::fabs(m[15]) < kZero && std::fabs(m[8]) < 0.02f && std::fabs(m[9]) < 0.02f;
+}
+
+// rotation only: three orthonormal rows, no translation
+bool UeRotation(const float* m)
+{
+    if (std::fabs(m[3]) > 1e-5f || std::fabs(m[7]) > 1e-5f || std::fabs(m[11]) > 1e-5f || std::fabs(m[12]) > 1e-3f || std::fabs(m[13]) > 1e-3f || std::fabs(m[14]) > 1e-3f ||
+        m[15] != 1.0f)
+        return false;
+    const float *a = m, *b = m + 4, *c = m + 8;
+    return std::fabs(CamDot(a, a) - 1.0f) < 0.002f && std::fabs(CamDot(b, b) - 1.0f) < 0.002f && std::fabs(CamDot(c, c) - 1.0f) < 0.002f && std::fabs(CamDot(a, b)) < 0.002f &&
+           std::fabs(CamDot(a, c)) < 0.002f && std::fabs(CamDot(b, c)) < 0.002f && !(std::fabs(m[0]) > 0.9999f && std::fabs(m[5]) > 0.9999f);
+}
+
+inline bool UeSame3(const float* a, const float* b, float tol) { return std::fabs(a[0] - b[0]) < tol && std::fabs(a[1] - b[1]) < tol && std::fabs(a[2] - b[2]) < tol; }
+
+// places of the camera in a buffer that holds its projection (once)
+void UeLearn(const uint8_t* cpu)
+{
+    constexpr uint32_t kSpan = 4096;
+    alignas(16) static thread_local float f[kSpan / 4];
+    if (!CamRead(cpu, reinterpret_cast<uint8_t*>(f), kSpan))
+        return;
+    for (uint32_t p = 0; p + 16 <= 2048 / 4; p += 4)
+    {
+        if (!UeProjection(f + p) || (f[p + 8] == 0.0f && f[p + 9] == 0.0f))
+            continue;
+        for (uint32_t r = 0; r + 16 <= p; r += 4)
+        {
+            if (!UeRotation(f + r))
+                continue;
+            const float *right = f + r, *up = f + r + 4, *fwd = f + r + 8;
+            for (uint32_t k = p + 16; k + 12 <= kSpan / 4; k += 4)
+            {
+                if (!UeSame3(f + k, fwd, 1e-4f) || !UeSame3(f + k + 4, up, 1e-4f) || !UeSame3(f + k + 8, right, 1e-4f))
+                    continue;
+                const float* high = f + k - 4;
+                if (CamDot(high, high) < 1.0f)
+                    return; // camera at the world's origin: nothing to tell its position from, next buffer
+                for (uint32_t q = k + 12; q + 8 <= kSpan / 4 && q < k + 256; q += 4)
+                    if (f[q] == -high[0] && f[q + 1] == -high[1] && f[q + 2] == -high[2])
+                    {
+                        g_ueRot = r * 4, g_ueHigh = (k - 4) * 4, g_ueNegHigh = q * 4;
+                        g_ueProj.store(p * 4, std::memory_order_release);
+                        Log("URTI ue: camera in the View uniform buffer: projection at +%u (p00 %.4f, p11 %.4f, near %.3f), view -> world at +%u, position at +%u (%.1f, %.1f, %.1f), its negation at +%u",
+                            p * 4, f[p], f[p + 5], f[p + 14], r * 4, (k - 4) * 4, high[0], high[1], high[2], q * 4);
+                        return;
+                    }
+            }
+        }
+    }
+}
+
+// one read: URTI's camera, or nothing if the buffer is not the main view (another layout, no sub-pixel jitter: a view without anti-aliasing)
+void UeRead(const uint8_t* cpu)
+{
+    const uint32_t P = g_ueProj.load(std::memory_order_acquire), R = g_ueRot.load(std::memory_order_relaxed), H = g_ueHigh.load(std::memory_order_relaxed),
+                   N = g_ueNegHigh.load(std::memory_order_relaxed);
+    alignas(16) float proj[16], rot[16], high[16], neg[8];
+    if (!CamRead(cpu + P, reinterpret_cast<uint8_t*>(proj), 64))
+        return;
+    g_ueReads.fetch_add(1, std::memory_order_relaxed);
+    if (!UeProjection(proj))
+        return;
+    if (proj[8] == 0.0f && proj[9] == 0.0f)
+    {
+        g_ueNoJitter.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!CamRead(cpu + R, reinterpret_cast<uint8_t*>(rot), 64) || !CamRead(cpu + H, reinterpret_cast<uint8_t*>(high), 64) || !CamRead(cpu + N, reinterpret_cast<uint8_t*>(neg), 32))
+        return;
+    // the same view's axes, the position and its negation: otherwise another buffer that happens to hold a projection there
+    if (!UeRotation(rot) || !UeSame3(high + 4, rot + 8, 1e-4f) || !UeSame3(high + 8, rot + 4, 1e-4f) || !UeSame3(high + 12, rot, 1e-4f) || neg[0] != -high[0] ||
+        neg[1] != -high[1] || neg[2] != -high[2])
+        return;
+    alignas(16) float f[32] = {};
+    f[0] = proj[0], f[5] = proj[5];
+    // URTI: x = p00 x - jx' w (its camera looks down -z); Unreal: x = p00 x + jx w
+    f[8] = -proj[8], f[9] = -proj[9], f[10] = 0.0f, f[11] = -1.0f, f[14] = proj[14];
+    std::memcpy(f + 16, rot, 12), std::memcpy(f + 20, rot + 4, 12);
+    f[24] = -rot[8], f[25] = -rot[9], f[26] = -rot[10];
+    // high + low (low = -PreViewTranslationLow)
+    f[28] = high[0] - neg[4], f[29] = high[1] - neg[5], f[30] = high[2] - neg[6], f[31] = 1.0f;
+    g_ueAccepted.fetch_add(1, std::memory_order_relaxed);
+    if (g_ueLogLeft.load(std::memory_order_relaxed) && g_ueLogLeft.fetch_sub(1) > 0)
+        Log("URTI ue: view at present %u: buffer %p, p00 %.5f p11 %.5f jitter (%.6f, %.6f) near %.3f forward (%.4f %.4f %.4f) position (%.2f %.2f %.2f)", g_uePresent.load(),
+            static_cast<const void*>(cpu), proj[0], proj[5], proj[8], proj[9], proj[14], rot[8], rot[9], rot[10], f[28], f[29], f[30]);
+    CamAccept(f);
+}
+
+void OnUeCamPush(command_list*, shader_stage, pipeline_layout, uint32_t, const descriptor_table_update& u)
+{
+    if (g_engine.load(std::memory_order_relaxed) != Engine::unreal || u.type != descriptor_type::constant_buffer || !u.count)
+        return;
+    const buffer_range& b = *static_cast<const buffer_range*>(u.descriptors);
+    uint64_t va = 0;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_camVaMutex);
+        const auto it = g_camVaOfRes.find(b.buffer.handle);
+        if (it == g_camVaOfRes.end())
+            return;
+        va = it->second + b.offset;
+    }
+    // the same buffer is bound again by most passes: read once
+    {
+        std::lock_guard<std::mutex> lock(g_ueVaMutex);
+        for (const uint64_t seen : g_ueVaSeen)
+            if (seen == va)
+                return;
+        g_ueVaSeen[g_ueVaNext++ % 8] = va;
+    }
+    if (!g_ueProj.load(std::memory_order_acquire))
+    {
+        if (g_ueLearnBudget.fetch_sub(1, std::memory_order_relaxed) > 0)
+            if (const uint8_t* cpu = CamCpuOfVa(va, 4096))
+                UeLearn(cpu);
+        return;
+    }
+    const uint32_t span = std::max({ g_ueProj.load(), g_ueRot.load(), g_ueHigh.load(), g_ueNegHigh.load() }) + 64;
+    if (const uint8_t* cpu = CamCpuOfVa(va, span))
+        UeRead(cpu);
+}
+
+void UeCamPresent()
+{
+    g_ueLearnBudget.store(64, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_ueVaMutex);
+        std::memset(g_ueVaSeen, 0, sizeof(g_ueVaSeen));
+    }
+    static uint32_t presents = 0;
+    g_uePresent.store(presents + 1, std::memory_order_relaxed);
+    if (presents % 6000 == 600)
+        g_ueLogLeft.store(24, std::memory_order_relaxed);
+    else if (presents % 6000 == 603)
+        g_ueLogLeft.store(0, std::memory_order_relaxed);
+    if (g_engine.load(std::memory_order_relaxed) == Engine::unreal && ++presents % 1800 == 0)
+        Log("URTI ue: camera reads %llu, accepted %llu, without jitter %llu; places %s", (unsigned long long)g_ueReads.load(), (unsigned long long)g_ueAccepted.load(),
+            (unsigned long long)g_ueNoJitter.load(), g_ueProj.load() ? "learnt" : "not found yet");
+}
+
+// a camera is read from the game's memory (fixed buffer of urti.ini camera_cb, or Unreal Engine's View uniform buffer)
+bool CamReaderOn() { return g_camCbvSize != 0 || g_engine.load(std::memory_order_relaxed) == Engine::unreal; }
+
 // Unreal Engine study (urti.ini ue_dump=1): four bursts of 90 presents, a minute apart, in which every constant buffer bound
 // directly to the root is saved (first binding of each root parameter per present: the View uniform buffer holds the camera, the
 // world origin, the sun, the global distance field's clipmaps); and the big textures created (3D volumes, square atlases from 2048):
@@ -473,7 +642,7 @@ void OnUeDumpPush(command_list*, shader_stage stages, pipeline_layout layout, ui
 void CamScanNoteResource(const resource_desc& desc, resource res)
 {
     UeDumpTexture(desc);
-    if ((!g_camCbvSize && !g_camOn.load(std::memory_order_relaxed) && !g_ueDump) || desc.type != resource_type::buffer || desc.buffer.size < 4096)
+    if (desc.type != resource_type::buffer || desc.buffer.size < 4096)
         return;
     if (desc.heap != memory_heap::upload && desc.heap != memory_heap::custom && desc.heap != memory_heap::scratch)
         return;
@@ -482,7 +651,7 @@ void CamScanNoteResource(const resource_desc& desc, resource res)
     if (FAILED(r->Map(0, nullptr, &p)) || !p)
         return;
     const CamBuffer entry = { r, static_cast<const uint8_t*>(p), desc.buffer.size };
-    if (g_camCbvSize || g_ueDump)
+    // (always: Unreal Engine is recognised from its pipelines, after its first upload buffers were created)
     {
         const uint64_t va = r->GetGPUVirtualAddress();
         std::unique_lock<std::shared_mutex> lock(g_camVaMutex);
@@ -680,6 +849,7 @@ void CamScanThread(uint32_t index, uint32_t present)
 void CamScanPresent()
 {
     UeDumpPresent();
+    UeCamPresent();
     if (g_camCbvSize)
     {
         const uint32_t now = g_camPresentIndex.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -758,17 +928,17 @@ void CamScanRegister()
         if (line.rfind("ue_dump=", 0) == 0)
             g_ueDump = std::atoi(line.c_str() + 8) != 0;
     }
+    // upload buffers known by their GPU address (the readers), Unreal Engine's camera (checked only once the engine is recognised)
+    reshade::register_event<reshade::addon_event::destroy_resource>(OnCamDestroyResource);
+    reshade::register_event<reshade::addon_event::push_descriptors>(OnUeCamPush);
     if (g_ueDump)
     {
-        if (!g_camCbvSize)
-            reshade::register_event<reshade::addon_event::destroy_resource>(OnCamDestroyResource);
         reshade::register_event<reshade::addon_event::push_descriptors>(OnUeDumpPush);
         Log("URTI ue: Unreal Engine study on (constant buffers in four bursts, big textures)");
     }
     g_camSizeNow.store(g_camCbvSize);
     if (g_camCbvSize)
     {
-        reshade::register_event<reshade::addon_event::destroy_resource>(OnCamDestroyResource);
         reshade::register_event<reshade::addon_event::push_descriptors>(OnCamRootBind);
         Log("URTI: the game's camera read from its %u-byte buffers", g_camCbvSize);
     }

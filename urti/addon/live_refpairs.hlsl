@@ -20,7 +20,7 @@ cbuffer Constants : register(b0)
     uint count;
     uint maxPairs;
     uint identityPose; // 1: the frame restarts from this frame (the pose read is no longer valid)
-    uint pad0;
+    float unitScale;   // the game's unit in metres
     uint pad1;
     uint pad2;
 };
@@ -42,7 +42,7 @@ void main(uint3 group : SV_GroupID, uint ti : SV_GroupIndex)
     if (ti == 0)
         gFresh = ((r.w >> 31) != 0 || refs.Load(base + 192) != n) ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
-    const float4 c = clip[r.x / 16 + ti * (n / S)];
+    const float4 c = clip[r.x / 16 + ti * (n / S)] * unitScale;
     const float2 shear = asfloat(motion.Load2(176)); // the game's sub-pixel jitter (game camera read; 0 otherwise)
     const float3 q = float3(c.x / p00 - shear.x * c.w, c.y / p11 - shear.y * c.w, c.w);
     const bool ok = all(isfinite(q)) && all(abs(q) < 20000.0);

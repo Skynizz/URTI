@@ -16,7 +16,7 @@ cbuffer Constants : register(b0)
     float p00;
     float p11;
     uint regionCount;
-    uint pad;
+    float unitScale; // the game's unit in metres
 };
 
 [numthreads(64, 1, 1)]
@@ -34,7 +34,7 @@ void main(uint3 group : SV_GroupID, uint ti : SV_GroupIndex)
         float3 v = float3(nan, nan, nan);
         if (i < filled)
         {
-            const float4 c = clip[first + i];
+            const float4 c = clip[first + i] * unitScale;
             const float3 cv = float3(c.x / p00 - shear.x * c.w, c.y / p11 - shear.y * c.w, c.w);
             if (all(isfinite(cv)) && all(abs(cv) < 20000.0))
             {

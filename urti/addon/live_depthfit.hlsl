@@ -12,7 +12,7 @@ cbuffer Constants : register(b0)
 {
     uint regionCount;
     uint totalBytes; // bytes of the frame's regions
-    uint pad0;
+    float unitScale; // the game's unit in metres: law in metres
     uint pad1;
 };
 
@@ -45,7 +45,7 @@ void main(uint t : SV_GroupThreadID)
         const uint4 r = RegionOf(i * 16);
         if (i * 16 < r.x || i * 16 - r.x >= min(counters.Load(r.z * 8), r.y))
             continue;
-        const float4 c = asfloat(so.Load4(i * 16));
+        const float4 c = asfloat(so.Load4(i * 16)) * unitScale;
         if (c.w > 1e-3 && c.w < 1e6 && abs(c.z) < 1e6)
             acc[0] += 1, acc[1] += c.w, acc[2] += c.z, acc[3] += double(c.w) * c.w, acc[4] += double(c.w) * c.z;
     }

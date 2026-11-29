@@ -12,7 +12,7 @@ cbuffer Constants : register(b0)
     float p00;
     float p11;
     uint regionCount;
-    uint pad;
+    float unitScale; // the game's unit in metres
 };
 
 #define T 64
@@ -21,7 +21,7 @@ groupshared float gArea[T], gE[T];
 
 float3 At(uint i)
 {
-    const float4 c = clip[i];
+    const float4 c = clip[i] * unitScale;
     return float3(c.x / p00, c.y / p11, c.w);
 }
 

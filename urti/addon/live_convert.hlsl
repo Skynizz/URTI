@@ -25,7 +25,7 @@ cbuffer Constants : register(b0)
     uint regionCount;
     uint maxPairs;
     uint heldStep; // 1: kept places moved by the camera motion below
-    uint pad1;
+    float unitScale; // the game's unit in metres (Unreal Engine: 0.01): vertices in metres
     uint pad2;
     float4 step0;  // camera motion since the previous frame (true space): rows of R, t
     float4 step1;
@@ -94,13 +94,13 @@ void main(uint id : SV_DispatchThreadID)
         const uint src = source[lo] & 0x7FFFFFFF;
         const uint filled = min(counters.Load(r.z * 8), r.y);
         const bool written = byte - r.x < filled;
-        const float4 c = written ? clip[(src + byte - r.x) / 16] : clip[src / 16];
+        const float4 c = (written ? clip[(src + byte - r.x) / 16] : clip[src / 16]) * unitScale;
         const float3 cv = float3(c.x / p00, c.y / p11, c.w);
         // aberrant vertex (non-finite, or further than 20 km): folded onto its region's first vertex, otherwise onto
         // the origin. A single one is enough to stretch the whole scene's box: the inner boxes, stored with
         // a precision relative to it, become worthless and no ray hits anything any more (v66-v67, fixed
         // places and rebuild every frame)
-        const float4 c0 = clip[src / 16];
+        const float4 c0 = clip[src / 16] * unitScale;
         const float3 v0 = float3(c0.x / p00, c0.y / p11, c0.w);
         if (all(isfinite(cv)) && all(abs(cv) < 20000.0))
         {

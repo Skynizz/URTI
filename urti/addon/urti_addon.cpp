@@ -2692,7 +2692,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
     // (only in game: an RT scene of at least 20 draws computed less than 2 seconds ago. In the menu, a search every 120 frames
     // never found a screen, restarted endlessly and led Red Dead to "out of memory")
     const bool inGame = live.sceneStamp != ~0ull && live.frame < live.sceneStamp + 120 && live.sceneCount >= 20;
-    const bool sunLost = g_camCbvSize == 0 && live.framesSinceSun >= 300 && inGame && !g_liveSunUnused;
+    const bool sunLost = !CamReaderOn() && live.framesSinceSun >= 300 && inGame && !g_liveSunUnused;
     const bool calibrationUseful = live.sunShadows || !live.depthReady || sunLost;
     if (live.enabled && g.phase == Phase::Idle && g.nextCapture == ~0ull &&
         (live.forceCalibration || ((!live.calibrated || sunLost) && calibrationUseful && g.frame >= live.nextCalibration)))

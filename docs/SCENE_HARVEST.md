@@ -147,3 +147,17 @@ texture coordinates are, and engine-specific geometry (Nanite). Both recent game
 
 The sandbox and the bench are for iterating. Nothing is called fixed or faster without a measurement in the
 game at real pace.
+
+### Unreal Engine camera (2026-11-29)
+
+- No hardware ray tracing in Dawnwalker: forcing the ray tracing console variables built nothing (no BLAS, TLAS or rays).
+- GPU deadlock: a present-queue wait on the game's async compute queues stopped the GPU ("the application has been suspended"). Queue sync is off for Unreal.
+- Study recorder `ue_dump=1` + `tools/analyse/ue_dump.py`: the View uniform buffer (FViewUniformShaderParameters) is bound directly to the root by almost every graphics and compute pass, once per present. Places in Dawnwalker:
+  - +192 TranslatedWorldToView and +256 ViewToTranslatedWorld (rows: right, up, forward);
+  - +448 ViewToClip, reverse-Z infinite, with the jitter;
+  - +1152 ViewOriginHigh, followed by ViewForward, ViewUp and ViewRight;
+  - +1344 and +1360 PreViewTranslationHigh and Low (the negated position).
+- The reader (`urti_camscan.inl`, automatic when the engine is Unreal) learns these places on the first buffer that has the projection. It checks every read: the axes come back after the position, and the negation matches. It skips views without jitter. Verified at the title screen: one view per present, learnt in the first seconds.
+- Unreal works in centimetres: `unit_scale` (0.01 for Unreal) multiplies the captured vertices (the whole homogeneous vector, so the depth law stays consistent), the camera position and the near plane. Everything URTI measures in metres (ray offsets, occlusion radius, depth tolerances, the 20 km bound) is right again.
+- With a camera read, frame sync and the UI-free image turn on for Unreal as they do for Red Dead.
+- Big textures seen (Lumen and distance fields, for a later step): 3D 1024x1024x128 R16 and 512x512x28 R8 (global distance field pages), 16320² and 13192² atlases (virtual shadow maps), 4096² with 13 mips.

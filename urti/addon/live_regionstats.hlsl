@@ -14,7 +14,7 @@ cbuffer Constants : register(b0)
     float p00;
     float p11;
     uint regionCount;
-    uint pad;
+    float unitScale; // the game's unit in metres
 };
 
 groupshared float gMin[64];
@@ -35,7 +35,7 @@ void main(uint3 group : SV_GroupID, uint ti : SV_GroupIndex)
     float3 lo = 1e9, hi = -1e9;
     for (uint i = ti * (stride / 64); i < n; i += stride)
     {
-        const float4 c = clip[first + i];
+        const float4 c = clip[first + i] * unitScale;
         if (c.w > 0.05 && all(isfinite(c)))
         {
             const float3 v = float3(c.x / p00, c.y / p11, c.w);
