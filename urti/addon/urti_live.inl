@@ -1191,8 +1191,10 @@ void LiveHotReload(ID3D12Device* device)
             // queue_sync off: Unreal Engine 5 runs async compute queues that wait on its graphics queue; a GPU wait of the present
             // queue on those queues closed a loop (each queue waiting on the other), the GPU stopped without being reset and
             // the game, without frames, closed itself ("the application has been suspended", Dawnwalker, 2026-11-28)
+            // geometry cache off: objects kept from earlier frames left dark ghosts of characters that had walked away in the occlusion;
+            // frame sync off: built for Red Dead's frame, it left Unreal's reflections uncomputed (2026-11-29, Dawnwalker, injected composite)
             if (unreal)
-                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0, queueSyncIni = 0, unitScaleIni = 0.01f;
+                slot = 2, channel = 0, invert = 1, gnSlotIni = 1, gnModeIni = 3, gnSignsIni = 0, queueSyncIni = 0, unitScaleIni = 0.01f, geoIni = 0, frameSyncIni = 0;
             char line[256];
             while (std::fgets(line, sizeof(line), f))
             {
