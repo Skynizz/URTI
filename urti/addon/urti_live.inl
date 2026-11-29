@@ -5658,6 +5658,15 @@ void OnReshadePresent(effect_runtime* runtime)
     UrtiStallTimer stallTimer("ReShade present");
     if (!OurDevice(runtime->get_device()))
         return;
+    // inject=1: the effect is applied inside the game's frame, outside ReShade's effects: it follows the same switches (effects on, the URTI
+    // technique ticked, the "URTI" box and F7)
+    if (g_injMode == 2)
+    {
+        const effect_technique technique = runtime->find_technique("urti.fx", "URTI");
+        const bool on = live.enabled && runtime->get_effects_state() && (!technique.handle || runtime->get_technique_state(technique));
+        if (on != g_injUserOn.exchange(on))
+            Log("URTI inject: %s by the player", on ? "on" : "off");
+    }
     // "URTI" menu checkbox: unticked, no RT computation at all (capture, structure, shadows, reflections, composition);
     // F7 does the same and the box follows
     if (const effect_uniform_variable v = runtime->find_uniform_variable("urti.fx", "UrtiOn"); v.handle && g_liveAtStart)

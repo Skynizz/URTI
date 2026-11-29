@@ -28,6 +28,13 @@ float g_injOcclusion = 1.0f, g_injRefl = 1.0f; // inject_occlusion=, inject_refl
 float g_injDarkMax = 0.5f;                      // inject_dark_max=: the most light the shadow / occlusion may remove
 float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 15.0f, 60.0f }; // inject_ao=, inject_ao_radius= (m), inject_ao_fade=start,end (m): occlusion from the depth
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
+// the player's switch: ReShade's effects on, the URTI technique ticked, the "URTI" box of its menu (F7 too); set by urti_live.inl
+std::atomic<bool> g_injUserOn{ true };
+// present of the injection before this one: URTI's computation is used only if published since (that is, the previous game frame's).
+// After a pause (Alt+Tab, loading) the computation can fall one frame behind: brought back by one frame of motion only, its mask
+// was shifted
+uint32_t g_injLastPresent = 0;
+std::atomic<uint64_t> g_injStale{ 0 };
 // These five are read again while the game runs (urti.ini checked every 60 presents): tuned on a still image, without restarting
 std::mutex g_injMutex;
 struct InjMark
@@ -319,9 +326,13 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         std::lock_guard<std::mutex> lock(g_injInMutex);
         in = g_injIn;
     }
-    const bool inputs = composite && !g_injOff && in.present && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
+    const bool fresh = in.present > g_injLastPresent;
+    const bool inputs = composite && !g_injOff && in.present && fresh && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
     if (composite && !inputs)
         g_injNoInput++;
+    if (composite && in.present && !fresh)
+        g_injStale++;
+    g_injLastPresent = g_injPresent.load();
     // the camera of the frame (Unreal Engine's View uniform buffer, urti_camscan.inl): projection and depth law in metres
     const GameCamera cam = CamGet(g_camSerial.load(std::memory_order_acquire));
     const float unit = g_engine.load() == Engine::unreal ? 0.01f : 1.0f;
@@ -414,7 +425,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 }
             }
             // 2. URTI's composite over the colour
-            if (composite && !g_injOff && (inputs || depthOk))
+            if (composite && !g_injOff && g_injUserOn.load(std::memory_order_relaxed) && (inputs || depthOk))
             {
                 const bool prev = g_inj.prevValid && g_inj.colour[cur ^ 1] && g_inj.colourState[cur ^ 1] == read;
                 const bool refl = inputs && in.hasRefl && in.refl && in.reflStrength > 0;
@@ -590,8 +601,9 @@ void InjPresent(swapchain* swap)
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
     if (p % 600 == 0)
-        Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
+        Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
+            (unsigned long long)g_injStale.load(),
             (unsigned long long)g_injBusy.load(), (unsigned long long)g_injRefused.load());
 }
 
