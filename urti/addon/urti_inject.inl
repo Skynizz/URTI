@@ -31,6 +31,7 @@ float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 15.0f, 60.0f }; /
 float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: reflections traced in the depth (strength, roughest surface reflecting)
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
+bool g_injFrameCam = false;                   // inject_frame_cam=1: the frame's own camera for the occlusion and reflections too (test)
 float g_injWorldDist = 150.0f;                // inject_world_dist=: surfaces written up to this distance (m)
 std::atomic<uint64_t> g_injWorldUpdates{ 0 };
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
@@ -385,7 +386,9 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     // the camera of the frame (Unreal Engine's View uniform buffer, urti_camscan.inl): projection and depth law in metres; this frame's own
     // when it was taken as the frame was recorded, otherwise the last published
     GameCamera cam = CamGet(g_camSerial.load(std::memory_order_acquire));
-    if (mark.hasCam)
+    // (the frame's own camera only with the world map on: taken for the occlusion and the reflections from the depth, it made the
+    // occlusion jump in all directions, 2026-11-29; those keep the published camera, as validated in game)
+    if (mark.hasCam && (g_injWorld || g_injFrameCam))
     {
         const float* mc = mark.cam;
         cam.p00 = mc[0], cam.p11 = mc[5], cam.jx = mc[8], cam.jy = mc[9], cam.a = mc[10], cam.b = mc[14];
@@ -724,7 +727,7 @@ void InjReadIni(bool first)
     // (inject_refl: URTI's own ray traced reflections, 0 by default: its rays see the characters only in Unreal Engine 5)
     float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 15.0f, 60.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
           worldDist = 150.0f;
-    bool world = false;
+    bool world = false, frameCam = false;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -741,6 +744,8 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_frame_cam=", 0) == 0)
+            frameCam = std::atoi(line.c_str() + 17) != 0;
         if (line.rfind("inject_world=", 0) == 0)
             world = std::atoi(line.c_str() + 13) != 0;
         if (line.rfind("inject_world_dist=", 0) == 0)
@@ -765,6 +770,7 @@ void InjReadIni(bool first)
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
     if (world != g_injWorld)
         Log("URTI inject: world map %s", world ? "on" : "off");
+    g_injFrameCam = frameCam;
     g_injWorld = world, g_injWorldDist = std::clamp(worldDist, 10.0f, 500.0f);
     g_injSsr = std::clamp(ssr, 0.0f, 2.0f), g_injRoughMax = std::clamp(roughMax, 0.05f, 1.0f), g_injWet = std::clamp(wet, 0.0f, 1.0f);
     g_injAo = std::clamp(ao, 0.0f, 2.0f), g_injAoRadius = std::clamp(aoRadius, 0.1f, 5.0f), g_injAoFade[0] = std::max(fade[0], 0.0f), g_injAoFade[1] = std::max(fade[1], fade[0] + 1.0f);
