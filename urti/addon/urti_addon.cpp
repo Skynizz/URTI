@@ -2692,8 +2692,16 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
                 g_gbufferPlace.clear();
             for (uint32_t k = 0; k < 8; k++)
                 g_liveGbufferFormats[k] = k < best->count && best->targets[k] ? reinterpret_cast<ID3D12Resource*>(best->targets[k])->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
-            for (uint32_t k = 0; k < best->count; k++)
-                g_gbufferPlace[best->targets[k]] = k;
+            // every set already recorded with these formats (the render graph's other textures, bound before this choice)
+            for (const auto& [first, set] : g_gbufferSets)
+            {
+                bool same = set.count == best->count;
+                for (uint32_t k = 0; k < set.count && same; k++)
+                    same = set.targets[k] && reinterpret_cast<ID3D12Resource*>(set.targets[k])->GetDesc().Format == g_liveGbufferFormats[k];
+                if (same)
+                    for (uint32_t k = 0; k < set.count; k++)
+                        g_gbufferPlace[set.targets[k]] = k;
+            }
         }
         if (best || g.frame % 30 == 0)
             for (auto it = g_gbufferSets.begin(); it != g_gbufferSets.end();)
