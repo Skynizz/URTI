@@ -31,6 +31,7 @@ float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 10.0f, 35.0f }; /
 float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: reflections traced in the depth (strength, roughest surface reflecting)
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
+bool g_injHistory = true;                     // inject_history=0: no history of URTI's own (each frame alone, the upscaler averages)
 bool g_injFrameCam = false;                   // inject_frame_cam=1: the frame's own camera for the occlusion and reflections too (test)
 float g_injWorldDist = 150.0f;                // inject_world_dist=: surfaces written up to this distance (m)
 std::atomic<uint64_t> g_injWorldUpdates{ 0 };
@@ -108,6 +109,12 @@ struct InjGpu
     ComPtr<ID3D12PipelineState> psoWorld;
     ComPtr<ID3D12Resource> world, worldConstants[3];
     bool worldFailed = false;
+    // URTI's own history (inject_composite.hlsl): 16 bytes per pixel, two, written in turn
+    ComPtr<ID3D12Resource> hist[2];
+    D3D12_RESOURCE_STATES histState[2] = { D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    uint64_t histBytes = 0;
+    uint32_t histCur = 0;
+    bool histWritten = false; // the other one was written by the previous injection, at this size
     bool mvReadbackFull[3] = {};
     uint64_t mvSums[6] = {}; // accumulated over the frames where the camera moves
     uint64_t ssrSums[7] = {};
@@ -186,13 +193,14 @@ void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOUR
 }
 
 // constants: root constants (count), or a constant buffer bound at the root (cbv: no 64-value limit)
-ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants, bool uav = false, bool cbv = false)
+ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants, uint32_t uavs = 0, bool cbv = false)
 {
-    std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1 + (uav ? 1 : 0));
+    std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1 + uavs);
     for (uint32_t i = 0; i < srvs; i++)
         ps[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, ps[i].Descriptor.ShaderRegister = i, ps[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    if (uav)
-        ps[srvs].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, ps[srvs].Descriptor.ShaderRegister = 1, ps[srvs].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; // (u0: the render target)
+    // (u0: the render target; the unordered access views from u1)
+    for (uint32_t i = 0; i < uavs; i++)
+        ps[srvs + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, ps[srvs + i].Descriptor.ShaderRegister = 1 + i, ps[srvs + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_PARAMETER& c = ps.back();
     if (cbv)
         c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, c.Descriptor.ShaderRegister = 0, c.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -218,7 +226,7 @@ bool InjCreate(ID3D12CommandQueue* queue)
         return false;
     ID3D12Device* d = g_inj.device.Get();
     g_inj.rs = InjRootSignature(d, 0, 4);
-    g_inj.rsComposite = InjRootSignature(d, 11, 0, true, true);
+    g_inj.rsComposite = InjRootSignature(d, 12, 0, 2, true); // t0-t11, u1 (check), u2 (history), b0
     // the composite's constants: one upload buffer per allocator (written when its list is recorded, read by the GPU until its fence passes)
     for (auto& cb : g_inj.constants)
     {
@@ -574,9 +582,35 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 InjTransition(l, in.material.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
                 InjTransition(l, in.gnormal.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
             }
-            // 2. URTI's composite over the colour
-            if (composite && !g_injOff && g_injUserOn.load(std::memory_order_relaxed) && (inputs || depthOk))
+            // 1d. URTI's history: the previous one read, this one written (16 bytes per pixel)
+            const uint64_t histNeed = uint64_t(rd.Width) * rd.Height * 16;
+            if (g_inj.histBytes != histNeed)
             {
+                D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+                D3D12_RESOURCE_DESC bd = {};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, bd.Width = histNeed, bd.Height = 1, bd.DepthOrArraySize = 1, bd.MipLevels = 1;
+                bd.SampleDesc.Count = 1, bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                for (int h = 0; h < 2; h++)
+                {
+                    g_inj.hist[h] = nullptr;
+                    if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_inj.hist[h]))))
+                        g_inj.hist[h] = nullptr;
+                    g_inj.histState[h] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                g_inj.histBytes = g_inj.hist[0] && g_inj.hist[1] ? histNeed : 0;
+                g_inj.histWritten = false;
+            }
+            const bool histOk = g_inj.histBytes == histNeed;
+            const uint32_t hOut = g_inj.histCur, hIn = hOut ^ 1;
+            const bool histPrevOk = histOk && g_inj.histWritten && g_injHistory;
+            bool histDone = false;
+            // 2. URTI's composite over the colour
+            if (histOk && composite && !g_injOff && g_injUserOn.load(std::memory_order_relaxed) && (inputs || depthOk))
+            {
+                InjTransition(l, g_inj.hist[hOut].Get(), g_inj.histState[hOut], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g_inj.histState[hOut] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                InjTransition(l, g_inj.hist[hIn].Get(), g_inj.histState[hIn], read);
+                g_inj.histState[hIn] = read;
                 const bool prev = g_inj.prevValid && g_inj.colour[cur ^ 1] && g_inj.colourState[cur ^ 1] == read;
                 const bool refl = inputs && in.hasRefl && in.refl && in.reflStrength > 0;
                 const bool bounce = inputs && in.hasBounce && in.bounce && in.albedo && in.bounceStrength > 0;
@@ -593,6 +627,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 l->SetGraphicsRootShaderResourceView(8, (ssrOk ? in.material.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(9, (ssrOk ? in.gnormal.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(10, (worldOk ? g_inj.world.Get() : any)->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(11, g_inj.hist[hIn]->GetGPUVirtualAddress());
                 struct
                 {
                     uint32_t width, height, curPitch, colourFormat, mvPitch, mvWidth, mvHeight, maskWidth, maskHeight, maskPitch, albedoPitch, flags;
@@ -604,7 +639,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u))) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
-                             (worldOk ? 2048u : 0u),
+                             (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
@@ -621,8 +656,9 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                 l->CopyBufferRegion(g_inj.mvCheck.Get(), 0, g_inj.mvZeros.Get(), 0, 256);
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                l->SetGraphicsRootUnorderedAccessView(11, g_inj.mvCheck->GetGPUVirtualAddress());
-                l->SetGraphicsRootConstantBufferView(12, g_inj.constants[k]->GetGPUVirtualAddress());
+                l->SetGraphicsRootUnorderedAccessView(12, g_inj.mvCheck->GetGPUVirtualAddress());
+                l->SetGraphicsRootUnorderedAccessView(13, g_inj.hist[hOut]->GetGPUVirtualAddress());
+                l->SetGraphicsRootConstantBufferView(14, g_inj.constants[k]->GetGPUVirtualAddress());
                 l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
                 l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -632,6 +668,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 g_inj.mvReadbackFull[k] = true;
                 g_injComposited++;
+                histDone = true;
             }
             if (ssrOk)
             {
@@ -640,6 +677,10 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             }
             if (worldOk)
                 InjTransition(l, g_inj.world.Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // (a frame without the composite: the next one starts its history again)
+            g_inj.histWritten = histDone;
+            if (histDone)
+                g_inj.histCur ^= 1;
             g_inj.prevValid = true, g_inj.cur ^= 1;
         }
     }
@@ -727,7 +768,7 @@ void InjReadIni(bool first)
     // (inject_refl: URTI's own ray traced reflections, 0 by default: its rays see the characters only in Unreal Engine 5)
     float mv[2] = { 1.0f, 1.0f }, occ = 0.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 10.0f, 35.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
           worldDist = 150.0f;
-    bool world = false, frameCam = false;
+    bool world = false, frameCam = false, history = true;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -744,6 +785,8 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_history=", 0) == 0)
+            history = std::atoi(line.c_str() + 15) != 0;
         if (line.rfind("inject_frame_cam=", 0) == 0)
             frameCam = std::atoi(line.c_str() + 17) != 0;
         if (line.rfind("inject_world=", 0) == 0)
@@ -770,7 +813,7 @@ void InjReadIni(bool first)
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
     if (world != g_injWorld)
         Log("URTI inject: world map %s", world ? "on" : "off");
-    g_injFrameCam = frameCam;
+    g_injFrameCam = frameCam, g_injHistory = history;
     g_injWorld = world, g_injWorldDist = std::clamp(worldDist, 10.0f, 500.0f);
     g_injSsr = std::clamp(ssr, 0.0f, 2.0f), g_injRoughMax = std::clamp(roughMax, 0.05f, 1.0f), g_injWet = std::clamp(wet, 0.0f, 1.0f);
     g_injAo = std::clamp(ao, 0.0f, 2.0f), g_injAoRadius = std::clamp(aoRadius, 0.1f, 5.0f), g_injAoFade[0] = std::max(fade[0], 0.0f), g_injAoFade[1] = std::max(fade[1], fade[0] + 1.0f);

@@ -24,6 +24,12 @@ ByteAddressBuffer material : register(t8); // this frame's GBufferB (bytes: roug
 ByteAddressBuffer gnormal : register(t9);  // this frame's GBufferA (world normals, R10G10B10A2: n * 0.5 + 0.5)
 ByteAddressBuffer worldGrid : register(t10); // the world map (world_update.hlsl): 3 x 128^3 cells around the camera
 RWByteAddressBuffer mvCheck : register(u1);
+// URTI's own history (flag 8192: the previous one is valid): per pixel uint4 (occlusion, view distance, reflected light x weight in half
+// floats, weight). Each frame alone is noisy on purpose (directions turned every frame); the upscaler averages that only while the
+// camera stays still: in motion it drops its history and the noise showed (the occlusion jumped, the reflections trembled). Brought by the
+// game's motion vectors, refused where the distance no longer matches (a newly uncovered point)
+ByteAddressBuffer histPrev : register(t11);
+RWByteAddressBuffer histOut : register(u2);
 
 cbuffer Constants : register(b0)
 {
@@ -42,7 +48,7 @@ cbuffer Constants : register(b0)
                       // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth;
                       // views (inject_flags): 256 Unreal's material (red roughness, green metallic, blue shading model / 15), 512 normals in camera
                       // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
-                      // traced in it; view 4096: the world map seen from the camera
+                      // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -112,7 +118,21 @@ float4 TraceWorld(float3 o, float3 d, float tStart)
         WorldCell(q, level, slot, tag);
         const uint2 c = worldGrid.Load2(slot * 8);
         if ((c.x >> 8) == tag && (c.x & 255) >= 128)
-            return float4(WorldLight(c.y), 1);
+        {
+            // (the cell and its filled neighbours: a smoother colour than one block)
+            float3 sum = WorldLight(c.y);
+            float n = 1;
+            const float3 offs[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
+            [unroll] for (uint j = 0; j < 6; j++)
+            {
+                uint s2, t2;
+                WorldCell(q + offs[j] * kCell[level], level, s2, t2);
+                const uint2 c2 = worldGrid.Load2(s2 * 8);
+                if ((c2.x >> 8) == t2 && (c2.x & 255) >= 128)
+                    sum += WorldLight(c2.y), n += 1;
+            }
+            return float4(sum / n, 1);
+        }
         t += kCell[level] * 0.75;
         if (t > 150.0)
             break;
@@ -316,13 +336,36 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float4 w = TraceWorld(float3(camX, camY, camZ), ToWorld(dv), 0.5);
         return float4(w.w > 0 ? w.rgb : float3(0.02, 0.0, 0.04), 1);
     }
-    // occlusion from this frame's depth (everything on screen, Nanite's scenery included)
+    // URTI's history at this point's place in the previous frame
+    const float viewZ = ViewPos(p).z;
+    bool histOk = false;
+    float hDark = 0, hW = 0;
+    float3 hCW = 0;
+    if (flags & 8192)
+    {
+        const int2 hp = int2(floor(float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)));
+        if (all(hp >= 0) && all(hp < int2(width, height)))
+        {
+            const uint4 h = histPrev.Load4((hp.y * width + hp.x) * 16);
+            const float hz = asfloat(h.y);
+            histOk = abs(hz - viewZ) < 0.05 * viewZ + 0.1 && isfinite(asfloat(h.x));
+            hDark = asfloat(h.x);
+            hCW = float3(f16tof32(h.z), f16tof32(h.z >> 16), f16tof32(h.w));
+            hW = f16tof32(h.w >> 16);
+            if (!all(isfinite(hCW)) || !isfinite(hW))
+                histOk = false;
+        }
+    }
+    // occlusion from this frame's depth (everything on screen, Nanite's scenery included), averaged with the history
     float dark = 0;
     if (flags & 64)
     {
         const float ao = DepthOcclusion(p);
         dark = isfinite(ao) ? aoStrength * (1.0 - saturate(ao)) : 0.0;
+        if (histOk)
+            dark = lerp(hDark, dark, 0.15);
     }
+    const float darkAo = dark;
     // URTI's computation, brought from the previous frame
     const float2 q = (float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)) * float2(maskWidth, maskHeight) / float2(width, height);
     const bool inside = (flags & 32) && all(q >= 0.0) && all(q < float2(maskWidth, maskHeight));
@@ -380,6 +423,8 @@ float4 ps(float4 position : SV_Position) : SV_Target
             return float4(rough, metal, model / 15.0, 1);
         if (flags & 512)
             return float4(N * 0.5 + 0.5, 1);
+        float3 cwRaw = 0; // reflected light x weight, this frame
+        float wRaw = 0;
         if (model != 0 && rough < roughMax && P.z < 200.0)
         {
             const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
@@ -398,7 +443,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 const float3 o = float3(camX, camY, camZ) + ToWorld(P + N * (0.05 + 0.002 * P.z));
                 const float4 w = TraceWorld(o, normalize(ToWorld(Rv)), 0.35);
                 if (w.w > 0)
-                    reflected = w.rgb, hit.w = 0.85;
+                    reflected = w.rgb, hit.w = 0.5; // (coarse: a hint of what is there, not a mirror)
             }
             if (hit.w > 0)
             {
@@ -408,11 +453,21 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 const float fresnel = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
                 const float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
                 if (all(isfinite(reflected)))
-                    c = lerp(c, max(reflected, 0.0), w);
-                layers.g = max(layers.g, w);
+                    cwRaw = max(reflected, 0.0) * w, wRaw = w;
             }
         }
+        // averaged with the history (weighted: a frame without a hit lowers the weight, not the colour)
+        float3 cw = cwRaw;
+        float wSum = wRaw;
+        if (histOk)
+            cw = lerp(hCW, cwRaw, 0.2), wSum = lerp(hW, wRaw, 0.2);
+        if (wSum > 1e-4)
+            c = lerp(c, cw / wSum, saturate(wSum));
+        layers.g = max(layers.g, wSum);
+        histOut.Store4((p.y * width + p.x) * 16, uint4(asuint(darkAo), asuint(viewZ), f32tof16(cw.r) | (f32tof16(cw.g) << 16), f32tof16(cw.b) | (f32tof16(wSum) << 16)));
     }
+    else
+        histOut.Store4((p.y * width + p.x) * 16, uint4(asuint(darkAo), asuint(viewZ), 0, 0));
     // reflection: the reflected point's colour in the previous frame's image (its own light, no user interface)
     if (inside && (flags & 2))
     {
