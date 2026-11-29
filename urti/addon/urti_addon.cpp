@@ -1888,13 +1888,13 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd)
 bool OnDraw(command_list* cmd, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
 {
     NoteDraw(cmd->get_native());
-    if (g_liveCapture)
+    if (g_liveCapture && !InjLightActive())
         LiveUiSnapshot(cmd);
     g_presentDraws.fetch_add(1, std::memory_order_relaxed);
     PassDraw(cmd->get_native(), vertexCount <= 4 && instanceCount == 1);
     if (g.phase == Phase::Capturing)
         CountDevice(cmd);
-    if ((g.phase == Phase::Capturing || g_liveCapture) && OurDevice(cmd->get_device()))
+    if ((g.phase == Phase::Capturing || (g_liveCapture && !InjLightActive())) && OurDevice(cmd->get_device()))
         CaptureDraw(Native(cmd), 0, { vertexCount, instanceCount, firstVertex, firstInstance, 0 }, [&](ID3D12GraphicsCommandList* list) {
             list->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
         });
@@ -1904,13 +1904,13 @@ bool OnDraw(command_list* cmd, uint32_t vertexCount, uint32_t instanceCount, uin
 bool OnDrawIndexed(command_list* cmd, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
     NoteDraw(cmd->get_native());
-    if (g_liveCapture)
+    if (g_liveCapture && !InjLightActive())
         LiveUiSnapshot(cmd);
     g_presentDraws.fetch_add(1, std::memory_order_relaxed);
     PassDraw(cmd->get_native(), false);
     if (g.phase == Phase::Capturing)
         CountDevice(cmd);
-    if ((g.phase == Phase::Capturing || g_liveCapture) && OurDevice(cmd->get_device()))
+    if ((g.phase == Phase::Capturing || (g_liveCapture && !InjLightActive())) && OurDevice(cmd->get_device()))
         CaptureDraw(Native(cmd), 1, { indexCount, instanceCount, firstIndex, uint32_t(vertexOffset), firstInstance }, [&](ID3D12GraphicsCommandList* list) {
             list->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         });
@@ -1929,7 +1929,7 @@ void STDMETHODCALLTYPE HookExecuteIndirect(ID3D12GraphicsCommandList* self, ID3D
     PassDraw(reinterpret_cast<uint64_t>(self), false);
     g_presentDraws.fetch_add(1, std::memory_order_relaxed);
     NoteDraw(reinterpret_cast<uint64_t>(self));
-    if ((g.phase == Phase::Capturing || g_liveCapture) && g.device && self->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    if ((g.phase == Phase::Capturing || (g_liveCapture && !InjLightActive())) && g.device && self->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
     {
         ComPtr<ID3D12Device> owner;
         if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == g.device)

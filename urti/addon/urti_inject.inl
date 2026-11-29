@@ -31,6 +31,11 @@ float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 10.0f, 35.0f }; /
 float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: reflections traced in the depth (strength, roughest surface reflecting)
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
+// inject_light=1 (default): only what the injected composite uses (G-buffer copies, the passes from the depth, the world map); URTI's
+// replayed draws and its own ray traced computation, unused with Unreal Engine 5 (its rays see the characters only), are skipped: 3 to 5 ms and
+// the game's frame time with them (its swings made the shadows and reflections jump)
+bool g_injLight = true;
+inline bool InjLightActive() { return g_injMode == 2 && g_injLight; }
 bool g_injHistory = true;                     // inject_history=0: no history of URTI's own (each frame alone, the upscaler averages)
 bool g_injFrameCam = false;                   // inject_frame_cam=1: the frame's own camera for the occlusion and reflections too (test)
 float g_injWorldDist = 150.0f;                // inject_world_dist=: surfaces written up to this distance (m)
@@ -80,16 +85,19 @@ struct InjInputs
 } g_injIn;
 std::mutex g_injInMutex;
 
+// the ring of URTI's lists: 8 (with 3, a GPU three injections behind made a frame go without the composite: the effect blinked)
+constexpr uint32_t kInjRing = 8;
+
 struct InjGpu
 {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> rs, rsComposite;
     std::map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> pso, psoComposite;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
-    ComPtr<ID3D12CommandAllocator> alloc[3];
+    ComPtr<ID3D12CommandAllocator> alloc[kInjRing];
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
-    uint64_t fenceValue = 0, allocDone[3] = {};
+    uint64_t fenceValue = 0, allocDone[kInjRing] = {};
     uint32_t next = 0;
     bool failed = false;
     // copies of the colour (two: this frame's and the previous one's) and of the motion vectors
@@ -103,11 +111,11 @@ struct InjGpu
     uint32_t frameIndex = 0;
     uint32_t colourW = 0, colourH = 0, cur = 0;
     bool prevValid = false;
-    ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3], constants[3];
+    ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[kInjRing], constants[kInjRing];
     // the world map: 3 x 128^3 cells of 8 bytes, its pass and constants
     ComPtr<ID3D12RootSignature> rsWorld;
     ComPtr<ID3D12PipelineState> psoWorld;
-    ComPtr<ID3D12Resource> world, worldConstants[3];
+    ComPtr<ID3D12Resource> world, worldConstants[kInjRing];
     bool worldFailed = false;
     // URTI's own history (inject_composite.hlsl): 16 bytes per pixel, two, written in turn
     ComPtr<ID3D12Resource> hist[2];
@@ -115,7 +123,7 @@ struct InjGpu
     uint64_t histBytes = 0;
     uint32_t histCur = 0;
     bool histWritten = false; // the other one was written by the previous injection, at this size
-    bool mvReadbackFull[3] = {};
+    bool mvReadbackFull[kInjRing] = {};
     uint64_t mvSums[6] = {}; // accumulated over the frames where the camera moves
     uint64_t ssrSums[7] = {};
     uint32_t ssrFrames = 0;
@@ -313,7 +321,7 @@ bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_
 // URTI's list, on the colour (in the render target state)
 ID3D12CommandList* InjRecord(const InjMark& mark)
 {
-    const uint32_t k = g_inj.next % 3;
+    const uint32_t k = g_inj.next % kInjRing;
     if (g_inj.fence->GetCompletedValue() < g_inj.allocDone[k])
     {
         g_injBusy++;
@@ -745,7 +753,7 @@ void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3
         g_injExecute(queue, at, lists);
     g_injExecute(queue, 1, &ours);
     queue->Signal(g_inj.fence.Get(), ++g_inj.fenceValue);
-    g_inj.allocDone[(g_inj.next - 1) % 3] = g_inj.fenceValue;
+    g_inj.allocDone[(g_inj.next - 1) % kInjRing] = g_inj.fenceValue;
     g_injExecute(queue, count - at, lists + at);
     g_injDone++;
 }
@@ -770,7 +778,7 @@ void InjReadIni(bool first)
     // (inject_refl: URTI's own ray traced reflections, 0 by default: its rays see the characters only in Unreal Engine 5)
     float mv[2] = { 1.0f, 1.0f }, occ = 0.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 10.0f, 35.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
           worldDist = 150.0f;
-    bool world = false, frameCam = false, history = true;
+    bool world = false, frameCam = false, history = true, light = true;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -787,6 +795,8 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_light=", 0) == 0)
+            light = std::atoi(line.c_str() + 13) != 0;
         if (line.rfind("inject_history=", 0) == 0)
             history = std::atoi(line.c_str() + 15) != 0;
         if (line.rfind("inject_frame_cam=", 0) == 0)
@@ -815,7 +825,9 @@ void InjReadIni(bool first)
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
     if (world != g_injWorld)
         Log("URTI inject: world map %s", world ? "on" : "off");
-    g_injFrameCam = frameCam, g_injHistory = history;
+    if (light != g_injLight)
+        Log("URTI inject: light mode %s", light ? "on (URTI's own computation skipped)" : "off");
+    g_injFrameCam = frameCam, g_injHistory = history, g_injLight = light;
     g_injWorld = world, g_injWorldDist = std::clamp(worldDist, 10.0f, 500.0f);
     g_injSsr = std::clamp(ssr, 0.0f, 2.0f), g_injRoughMax = std::clamp(roughMax, 0.05f, 1.0f), g_injWet = std::clamp(wet, 0.0f, 1.0f);
     g_injAo = std::clamp(ao, 0.0f, 2.0f), g_injAoRadius = std::clamp(aoRadius, 0.1f, 5.0f), g_injAoFade[0] = std::max(fade[0], 0.0f), g_injAoFade[1] = std::max(fade[1], fade[0] + 1.0f);

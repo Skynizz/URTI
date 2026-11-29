@@ -1162,6 +1162,7 @@ bool Newer(const FILETIME& a, const FILETIME& b) { return CompareFileTime(&a, &b
 // every 30 frames: urti.ini modified -> settings read again; shader recompiled in urti_shaders -> pipeline
 // recreated (the old one is released three frames later)
 void LiveGeoFlush(const char* why);
+void LiveInjectPublishLight();
 void LiveHotReload(ID3D12Device* device)
 {
     if (live.frame % 30 != 0)
@@ -1883,6 +1884,12 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
     }
     if (g.phase != Phase::Idle)
         return;
+    if (InjLightActive())
+    {
+        LiveInjectPublishLight();
+        live.frame++;
+        return;
+    }
     live.statEffects++;
     ID3D12Device5* device5 = nullptr;
     if (FAILED(g.device->QueryInterface(IID_PPV_ARGS(&device5))))
@@ -4783,8 +4790,24 @@ void LiveInjectPublish(ID3D12GraphicsCommandList* list, bool reflections, bool b
     in.menuRefl = live.menuRefl;
 }
 
+// light mode (urti_inject.inl): only the G-buffer copies made in the game's frame are published, for the reflections from the depth
+void LiveInjectPublishLight()
+{
+    std::lock_guard<std::mutex> lock(g_injInMutex);
+    InjInputs& in = g_injIn;
+    in.mask = nullptr, in.hasRefl = false, in.hasBounce = false, in.occlusion = in.reflStrength = in.bounceStrength = 0;
+    in.present = g_injPresent.load();
+    const bool mat = !live.frameSync && live.materialBuf && live.materialFrame != ~0ull && live.frame <= live.materialFrame + 2;
+    const bool gn = !live.frameSync && live.gnBuf && live.gnFrame != ~0ull && live.frame <= live.gnFrame + 2 && live.gnMode == 3;
+    in.material = mat ? live.materialBuf : nullptr, in.matPitch = live.materialPitch, in.matWidth = live.materialWidth, in.matHeight = live.materialHeight;
+    in.gnormal = gn ? live.gnBuf : nullptr, in.gnPitch = live.gnPitch, in.gnWidth = live.gnWidth, in.gnHeight = live.gnHeight;
+    in.menuRefl = live.menuRefl;
+}
+
 void LiveComposite(effect_runtime* runtime)
 {
+    if (InjLightActive())
+        return;
     live.composedNow = false;
     if (live.showGameOnly)
         return; // F4: before (the RT computation goes on: going back to "after" is immediate)
