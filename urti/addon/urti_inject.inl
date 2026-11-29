@@ -26,13 +26,14 @@ float g_injMvScale[2] = { 1.0f, 1.0f };
 uint32_t g_injFlags = 0; // inject_flags=: 8 surface cache colours in reflections, 16 URTI's layers only (red mask, green reflection weight, blue bounce)
 float g_injOcclusion = 1.0f, g_injRefl = 1.0f; // inject_occlusion=, inject_refl=: multipliers of the shadow / occlusion and of the reflections
 float g_injDarkMax = 0.5f;                      // inject_dark_max=: the most light the shadow / occlusion may remove
+float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 15.0f, 60.0f }; // inject_ao=, inject_ao_radius= (m), inject_ao_fade=start,end (m): occlusion from the depth
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
 // These five are read again while the game runs (urti.ini checked every 60 presents): tuned on a still image, without restarting
 std::mutex g_injMutex;
 struct InjMark
 {
-    uint64_t colour = 0, motion = 0;
-    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON;
+    uint64_t colour = 0, motion = 0, depth = 0;
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON; // (depth: its depth plane's, the first one listed)
 };
 std::unordered_map<uint64_t, InjMark> g_injMarks; // native list -> what its barriers announce
 std::atomic<uint32_t> g_injScreenW{ 0 }, g_injScreenH{ 0 }, g_injPresent{ 0 };
@@ -69,6 +70,10 @@ struct InjGpu
     D3D12_RESOURCE_STATES colourState[2] = { D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST }, motionState = D3D12_RESOURCE_STATE_COPY_DEST;
     uint64_t colourBytes = 0, motionBytes = 0;
     uint32_t motionPitch = 0, motionW = 0, motionH = 0, motionPresent = 0; // last copy of the motion vectors
+    ComPtr<ID3D12Resource> depth; // this frame's depth plane
+    D3D12_RESOURCE_STATES depthStateOwn = D3D12_RESOURCE_STATE_COPY_DEST;
+    uint64_t depthBytes = 0;
+    uint32_t frameIndex = 0;
     uint32_t colourW = 0, colourH = 0, cur = 0;
     bool prevValid = false;
     ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3];
@@ -115,6 +120,11 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             mark.colour = res[i].handle;
         else if (toSrv && renderSized && d.texture.format == format::r16g16_float)
             mark.motion = res[i].handle, mark.motionState = InjState(before[i]);
+        // 32-bit depth (with or without stencil): its planes are listed one after the other, the depth's first
+        else if (toSrv && renderSized && !mark.depth &&
+                 (d.texture.format == format::r32_g8_typeless || d.texture.format == format::d32_float_s8_uint || d.texture.format == format::r32_typeless ||
+                  d.texture.format == format::d32_float))
+            mark.depth = res[i].handle, mark.depthState = InjState(before[i]);
     }
     if (!output || !mark.colour)
         return;
@@ -131,13 +141,13 @@ void InjReset(command_list* cmd)
     g_injMarks.erase(cmd->get_native());
 }
 
-void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
+void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b, UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 {
     if (a == b)
         return;
     D3D12_RESOURCE_BARRIER x = {};
     x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    x.Transition.pResource = r, x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, x.Transition.StateBefore = a, x.Transition.StateAfter = b;
+    x.Transition.pResource = r, x.Transition.Subresource = sub, x.Transition.StateBefore = a, x.Transition.StateAfter = b;
     l->ResourceBarrier(1, &x);
 }
 
@@ -170,7 +180,7 @@ bool InjCreate(ID3D12CommandQueue* queue)
         return false;
     ID3D12Device* d = g_inj.device.Get();
     g_inj.rs = InjRootSignature(d, 0, 4);
-    g_inj.rsComposite = InjRootSignature(d, 7, 20, true);
+    g_inj.rsComposite = InjRootSignature(d, 8, 30, true);
     // motion vector check: sums on the GPU (UAV), zeros to restart them, read back three injections later
     {
         D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
@@ -312,6 +322,10 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     const bool inputs = composite && !g_injOff && in.present && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
     if (composite && !inputs)
         g_injNoInput++;
+    // the camera of the frame (Unreal Engine's View uniform buffer, urti_camscan.inl): projection and depth law in metres
+    const GameCamera cam = CamGet(g_camSerial.load(std::memory_order_acquire));
+    const float unit = g_engine.load() == Engine::unreal ? 0.01f : 1.0f;
+    const bool camOk = cam.p00 > 0 && cam.b > 0;
     D3D12_RENDER_TARGET_VIEW_DESC vd = {};
     vd.Format = f, vd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_inj.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -373,34 +387,67 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 g_inj.motionState = read;
                 g_inj.motionPitch = mfp.Footprint.RowPitch, g_inj.motionW = mfp.Footprint.Width, g_inj.motionH = mfp.Footprint.Height, g_inj.motionPresent = g_injPresent.load();
             }
+            // 1b. this frame's depth (its depth plane: occlusion from the depth, everything on screen, Nanite's scenery included)
+            bool depthOk = false;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT dfp = {};
+            if (ID3D12Resource* depth = reinterpret_cast<ID3D12Resource*>(mark.depth); depth && camOk && g_injAo > 0)
+            {
+                const D3D12_RESOURCE_DESC dd = depth->GetDesc();
+                UINT64 total = 0;
+                g_inj.device->GetCopyableFootprints(&dd, 0, 1, 0, &dfp, nullptr, nullptr, &total);
+                if (!g_inj.depth || g_inj.depthBytes < total)
+                {
+                    g_inj.depth = MakeBuffer(g_inj.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                    g_inj.depthBytes = g_inj.depth ? total : 0, g_inj.depthStateOwn = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
+                if (g_inj.depth && dfp.Footprint.Width == rd.Width && dfp.Footprint.Height >= rd.Height)
+                {
+                    InjTransition(l, g_inj.depth.Get(), g_inj.depthStateOwn, D3D12_RESOURCE_STATE_COPY_DEST);
+                    InjTransition(l, depth, mark.depthState, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+                    dst.pResource = g_inj.depth.Get(), dst.PlacedFootprint = dfp;
+                    src.pResource = depth, src.SubresourceIndex = 0;
+                    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    InjTransition(l, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, mark.depthState, 0);
+                    InjTransition(l, g_inj.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+                    g_inj.depthStateOwn = read;
+                    depthOk = true;
+                }
+            }
             // 2. URTI's composite over the colour
-            if (inputs)
+            if (composite && !g_injOff && (inputs || depthOk))
             {
                 const bool prev = g_inj.prevValid && g_inj.colour[cur ^ 1] && g_inj.colourState[cur ^ 1] == read;
-                const bool refl = in.hasRefl && in.refl && in.reflStrength > 0;
-                const bool bounce = in.hasBounce && in.bounce && in.albedo && in.bounceStrength > 0;
-                ID3D12Resource* any = in.mask.Get();
+                const bool refl = inputs && in.hasRefl && in.refl && in.reflStrength > 0;
+                const bool bounce = inputs && in.hasBounce && in.bounce && in.albedo && in.bounceStrength > 0;
+                ID3D12Resource* any = g_inj.colour[cur].Get();
                 l->SetGraphicsRootSignature(g_inj.rsComposite.Get());
                 l->SetGraphicsRootShaderResourceView(0, g_inj.colour[cur]->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(1, (prev ? g_inj.colour[cur ^ 1] : g_inj.colour[cur])->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(2, g_inj.motion->GetGPUVirtualAddress());
-                l->SetGraphicsRootShaderResourceView(3, in.mask->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(3, (inputs ? in.mask.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(4, (refl ? in.refl.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(5, (bounce ? in.bounce.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(6, (bounce ? in.albedo.Get() : any)->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(7, (depthOk ? g_inj.depth.Get() : any)->GetGPUVirtualAddress());
                 struct
                 {
                     uint32_t width, height, curPitch, colourFormat, mvPitch, mvWidth, mvHeight, maskWidth, maskHeight, maskPitch, albedoPitch, flags;
-                    float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, darkMax, pad[2];
+                    float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, darkMax;
+                    uint32_t depthPitch, frameIndex;
+                    float nearM, p00, p11, jx, jy, aoRadius, aoStrength, aoFadeStart, aoFadeEnd, pad3;
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
-                         mfp.Footprint.Height, in.maskWidth, in.maskHeight, in.maskPitch, in.albedoPitch,
-                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u), in.occlusion * g_injOcclusion, in.reflStrength * g_injRefl, in.bounceStrength,
-                         g_injMvScale[0], g_injMvScale[1], g_injDarkMax, { 0, 0 } };
+                         mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u),
+                         inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
+                         g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
+                         // (URTI's camera form: jitter of opposite sign to Unreal's)
+                         cam.b * unit, cam.p00, cam.p11, -cam.jx, -cam.jy, g_injAoRadius, g_injAo, g_injAoFade[0], g_injAoFade[1], 0.0f };
+                static_assert(sizeof(cc) == 30 * 4, "root constants");
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                 l->CopyBufferRegion(g_inj.mvCheck.Get(), 0, g_inj.mvZeros.Get(), 0, 256);
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                l->SetGraphicsRootUnorderedAccessView(7, g_inj.mvCheck->GetGPUVirtualAddress());
-                l->SetGraphicsRoot32BitConstants(8, 20, &cc, 0);
+                l->SetGraphicsRootUnorderedAccessView(8, g_inj.mvCheck->GetGPUVirtualAddress());
+                l->SetGraphicsRoot32BitConstants(9, 30, &cc, 0);
                 l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
                 l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -495,7 +542,7 @@ void InjReadIni(bool first)
         return;
     seen = a.ftLastWriteTime;
     uint32_t flags = 0;
-    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 1.0f, dark = 0.5f;
+    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 1.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 15.0f, 60.0f };
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -512,12 +559,19 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_ao=", 0) == 0)
+            ao = float(std::atof(line.c_str() + 10));
+        if (line.rfind("inject_ao_radius=", 0) == 0)
+            aoRadius = float(std::atof(line.c_str() + 17));
+        if (line.rfind("inject_ao_fade=", 0) == 0)
+            std::sscanf(line.c_str() + 15, "%f,%f", &fade[0], &fade[1]);
         if (line.rfind("inject_dark_max=", 0) == 0)
             dark = float(std::atof(line.c_str() + 16));
         if (line.rfind("inject_off=", 0) == 0)
             off = std::atoi(line.c_str() + 11) != 0;
     }
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
+    g_injAo = std::clamp(ao, 0.0f, 2.0f), g_injAoRadius = std::clamp(aoRadius, 0.1f, 5.0f), g_injAoFade[0] = std::max(fade[0], 0.0f), g_injAoFade[1] = std::max(fade[1], fade[0] + 1.0f);
     if (mvGiven || g_injMvFromIni)
         g_injMvScale[0] = mv[0], g_injMvScale[1] = mv[1];
     g_injMvFromIni = mvGiven;
