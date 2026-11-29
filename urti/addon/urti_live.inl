@@ -4766,6 +4766,12 @@ void LiveInjectPublish(ID3D12GraphicsCommandList* list, bool reflections, bool b
     in.maskWidth = live.width, in.maskHeight = live.height, in.maskPitch = live.shadowPitch, in.albedoPitch = live.albedoPitch;
     in.occlusion = occlusion, in.reflStrength = reflStrength, in.bounceStrength = bounceStrength;
     in.present = g_injPresent.load();
+    // G-buffer copies (rewritten in the game's next frame before the injection reads them): material and normals, if copied lately
+    const bool mat = !live.frameSync && live.materialBuf && live.materialFrame != ~0ull && live.frame <= live.materialFrame + 2;
+    const bool gn = !live.frameSync && live.gnBuf && live.gnFrame != ~0ull && live.frame <= live.gnFrame + 2 && live.gnMode == 3;
+    in.material = mat ? live.materialBuf : nullptr, in.matPitch = live.materialPitch, in.matWidth = live.materialWidth, in.matHeight = live.materialHeight;
+    in.gnormal = gn ? live.gnBuf : nullptr, in.gnPitch = live.gnPitch, in.gnWidth = live.gnWidth, in.gnHeight = live.gnHeight;
+    in.menuRefl = live.menuRefl;
 }
 
 void LiveComposite(effect_runtime* runtime)

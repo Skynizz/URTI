@@ -20,6 +20,8 @@ ByteAddressBuffer albedo : register(t6); // the surfaces' own colour, RGBA8 sRGB
 // motion vector check: on one pixel in 61, the previous colour brought by each convention of the vectors against this frame's colour
 // (sums of the luminance gap x 1000: 0 none, 1 pixels, 2 pixels reversed, 3 half-screen units with y down, 4 the same reversed; 5: pixels counted)
 ByteAddressBuffer depthBuf : register(t7); // this frame's depth (32-bit float, rows of depthPitch bytes; reverse Z: near / distance)
+ByteAddressBuffer material : register(t8); // this frame's GBufferB (bytes: roughness, specular, metallic, shading model), copied after the G-buffer
+ByteAddressBuffer gnormal : register(t9);  // this frame's GBufferA (world normals, R10G10B10A2: n * 0.5 + 0.5)
 RWByteAddressBuffer mvCheck : register(u1);
 
 cbuffer Constants : register(b0)
@@ -36,7 +38,7 @@ cbuffer Constants : register(b0)
     uint maskPitch;
     uint albedoPitch;
     uint flags;       // 1 previous colour valid, 2 reflections, 4 bounce, 8 surface cache colours, 16 debug: URTI's layers only,
-                      // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth
+                      // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -54,8 +56,86 @@ cbuffer Constants : register(b0)
     float aoStrength; // share of the occlusion from the depth
     float aoFadeStart; // metres: beyond, less and less (fog, haze: the light there is mostly the air's)
     float aoFadeEnd;
-    float pad3;
+    uint matPitch;
+    uint gnPitch;
+    float camRight[3]; // the camera's axes in the world (Unreal's View uniform buffer): world normals -> camera space
+    float camUp[3];
+    float camFwd[3];
+    float roughMax;    // reflections only on surfaces smoother than this
+    float ssrStrength;
 };
+
+float3 ViewPos(int2 t);
+
+// Unreal's world normal of this pixel, in camera space (x right, y up, z forward)
+float3 ViewNormal(int2 t)
+{
+    const uint v = gnormal.Load(t.y * gnPitch + t.x * 4);
+    const float3 n = normalize(float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0);
+    return float3(dot(n, float3(camRight[0], camRight[1], camRight[2])), dot(n, float3(camUp[0], camUp[1], camUp[2])), dot(n, float3(camFwd[0], camFwd[1], camFwd[2])));
+}
+
+float2 ScreenOf(float3 v) // pixel position of a camera-space point
+{
+    const float2 ndc = float2(p00 * v.x / v.z + jx, p11 * v.y / v.z + jy);
+    return float2((ndc.x * 0.5 + 0.5) * width, (0.5 - ndc.y * 0.5) * height);
+}
+
+// reflection traced in this frame's depth: the reflected direction drawn in the roughness lobe (GGX, turned every frame: the upscaler
+// averages the lobe), marched toward the far end, the first point behind the depth surface. Weight 0: nothing found (off screen, hidden)
+float4 TraceReflection(int2 p, float3 P, float3 N, float rough, float noise)
+{
+    const float3 V = normalize(P);
+    // half vector drawn around the normal (GGX, alpha = roughness squared)
+    const float a = rough * rough;
+    const float u1 = frac(noise * 1.618034), u2 = frac(noise * 2.718282 + 0.31);
+    const float cosT = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1)), sinT = sqrt(1.0 - cosT * cosT), ph = 6.2831853 * u2;
+    const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 tx = normalize(cross(up, N)), ty = cross(N, tx);
+    const float3 H = normalize(tx * (sinT * cos(ph)) + ty * (sinT * sin(ph)) + N * cosT);
+    float3 R = reflect(V, H);
+    if (dot(R, N) <= 0.0)
+        R = reflect(V, N);
+    // (toward the camera: the screen does not hold what is behind it)
+    if (R.z < -0.3)
+        return 0;
+    const float maxDist = min(60.0, P.z * 4.0 + 5.0);
+    float3 prevRay = P + N * (0.02 + 0.002 * P.z);
+    float tPrev = 0;
+    [loop] for (uint k = 1; k <= 28; k++)
+    {
+        const float t = maxDist * pow(k / 28.0, 2.0) + 0.05 * k * (0.5 + noise);
+        const float3 ray = P + N * (0.02 + 0.002 * P.z) + R * t;
+        if (ray.z <= 0.05)
+            return 0;
+        const float2 s = ScreenOf(ray);
+        if (any(s < 0.0) || any(s >= float2(width, height)))
+            return 0;
+        const float sceneZ = ViewPos(int2(s)).z;
+        const float thick = 0.15 + 0.03 * ray.z + (t - tPrev) * 0.6;
+        if (ray.z > sceneZ + 0.01 && ray.z - sceneZ < thick)
+        {
+            // refined between the last two points
+            float lo = tPrev, hi = t;
+            [unroll] for (uint r = 0; r < 4; r++)
+            {
+                const float mid = 0.5 * (lo + hi);
+                const float3 m = P + N * (0.02 + 0.002 * P.z) + R * mid;
+                if (m.z > ViewPos(int2(ScreenOf(m))).z + 0.01)
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            const float2 hs = ScreenOf(P + N * (0.02 + 0.002 * P.z) + R * hi);
+            // fading at the screen's edges, and for rays that go back toward the camera
+            const float2 e = min(hs, float2(width, height) - hs) / (0.08 * float2(width, height));
+            const float conf = saturate(min(e.x, e.y)) * saturate(1.0 + R.z * 3.0);
+            return float4(hs, 0, conf);
+        }
+        prevRay = ray, tPrev = t;
+    }
+    return 0;
+}
 
 // position seen from the camera (metres; x right, y up, z forward), 0 depth: sky
 float3 ViewPos(int2 t)
@@ -203,6 +283,32 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float3 alb = SrgbToLinear(float3(ra & 255, (ra >> 8) & 255, (ra >> 16) & 255) / 255.0);
         c += alb * max(g, 0.0) * bounceStrength;
         layers.b = dot(g, 0.333);
+    }
+    // reflection traced in this frame's depth: Unreal's own roughness and normals, the colour of this frame before its user interface.
+    // Where nothing is found, the game's reflection stays (never worse than the game)
+    if (flags & 128)
+    {
+        const uint mv8 = material.Load(p.y * matPitch + p.x * 4);
+        const float rough = float(mv8 & 255) / 255.0, specular = float((mv8 >> 8) & 255) / 255.0, metal = float((mv8 >> 16) & 255) / 255.0;
+        const uint model = (mv8 >> 24) & 15;
+        const float3 P = ViewPos(p);
+        if (model != 0 && rough < roughMax && P.z < 200.0)
+        {
+            const float3 N = ViewNormal(p);
+            const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
+            const float4 hit = TraceReflection(p, P, N, rough, noise);
+            if (hit.w > 0)
+            {
+                const float3 reflected = SampleColour(cur, hit.xy);
+                const float f0 = lerp(0.08 * specular, 0.9, metal);
+                const float cosV = saturate(dot(-normalize(P), N));
+                const float fresnel = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
+                const float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
+                if (all(isfinite(reflected)))
+                    c = lerp(c, max(reflected, 0.0), w);
+                layers.g = max(layers.g, w);
+            }
+        }
     }
     // reflection: the reflected point's colour in the previous frame's image (its own light, no user interface)
     if (inside && (flags & 2))
