@@ -1602,7 +1602,8 @@ void LiveGbufferBarrier(command_list* cmd, uint32_t count, const resource* resou
             target = g_liveGbuffer[live.materialSlot];
         // the surfaces' own colour (first G-buffer target): light bounce
         if (g_liveGbufferCount >= 3 && live.giStrength > 0 && live.aoAmount > 0)
-            albedoTarget = g_liveGbuffer[0], normalTarget = live.personMask ? g_liveGbuffer[1] : 0;
+            // (Unreal Engine: target 0 is the scene's colour, the base colour is GBufferC, target 3)
+            albedoTarget = g_liveGbuffer[g_engine.load() == Engine::unreal && g_liveGbufferCount >= 4 ? 3 : 0], normalTarget = live.personMask ? g_liveGbuffer[1] : 0;
         // motion vectors: a G-buffer target with two 16-bit floats (the n-th if there are several)
         uint64_t candidates[8] = {};
         uint32_t found = 0;
