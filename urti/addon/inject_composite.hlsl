@@ -22,6 +22,7 @@ ByteAddressBuffer albedo : register(t6); // the surfaces' own colour, RGBA8 sRGB
 ByteAddressBuffer depthBuf : register(t7); // this frame's depth (32-bit float, rows of depthPitch bytes; reverse Z: near / distance)
 ByteAddressBuffer material : register(t8); // this frame's GBufferB (bytes: roughness, specular, metallic, shading model), copied after the G-buffer
 ByteAddressBuffer gnormal : register(t9);  // this frame's GBufferA (world normals, R10G10B10A2: n * 0.5 + 0.5)
+ByteAddressBuffer worldGrid : register(t10); // the world map (world_update.hlsl): 3 x 128^3 cells around the camera
 RWByteAddressBuffer mvCheck : register(u1);
 
 cbuffer Constants : register(b0)
@@ -40,7 +41,8 @@ cbuffer Constants : register(b0)
     uint flags;       // 1 previous colour valid, 2 reflections, 4 bounce, 8 surface cache colours, 16 debug: URTI's layers only,
                       // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth;
                       // views (inject_flags): 256 Unreal's material (red roughness, green metallic, blue shading model / 15), 512 normals in camera
-                      // space, 1024 reflections found (green: how sure, red: smooth enough)
+                      // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
+                      // traced in it; view 4096: the world map seen from the camera
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -71,7 +73,57 @@ cbuffer Constants : register(b0)
     float worldUpX;
     float worldUpY;
     float worldUpZ;
+    float camX;        // the camera's place in the world (metres), for the world map
+    float camY;
+    float camZ;
 };
+
+static const uint kSide = 128;
+static const float kCell[3] = { 0.25, 1.0, 4.0 };
+
+void WorldCell(float3 w, uint level, out uint slot, out uint tag)
+{
+    const int3 c = int3(floor(w / kCell[level]));
+    const uint3 m = uint3(c & int(kSide - 1));
+    slot = level * kSide * kSide * kSide + m.x + m.y * kSide + m.z * kSide * kSide;
+    const int3 b = c >> 7;
+    tag = ((uint(b.x) * 73856093u) ^ (uint(b.y) * 19349663u) ^ (uint(b.z) * 83492791u) ^ (level * 2654435761u)) >> 8;
+}
+
+float3 WorldLight(uint v) { return exp2(float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 18.0 - 12.0); }
+
+// a ray in the world map: fine cells near, coarser further (steps of three quarters of a cell); w = 0: nothing met
+float4 TraceWorld(float3 o, float3 d, float tStart)
+{
+    const float3 cam = float3(camX, camY, camZ);
+    float t = tStart;
+    [loop] for (uint i = 0; i < 112; i++)
+    {
+        const uint level = t < 6.0 ? 0 : t < 30.0 ? 1 : 2;
+        const float3 q = o + d * t;
+        if (any(abs(q - cam) >= kCell[level] * kSide * 0.5))
+        {
+            if (level == 2)
+                break;
+            t += kCell[level] * 0.75;
+            continue;
+        }
+        uint slot, tag;
+        WorldCell(q, level, slot, tag);
+        const uint2 c = worldGrid.Load2(slot * 8);
+        if ((c.x >> 8) == tag && (c.x & 255) >= 128)
+            return float4(WorldLight(c.y), 1);
+        t += kCell[level] * 0.75;
+        if (t > 150.0)
+            break;
+    }
+    return 0;
+}
+
+float3 ToWorld(float3 v) // camera-space direction -> world
+{
+    return float3(camRightX, camRightY, camRightZ) * v.x + float3(camUpX, camUpY, camUpZ) * v.y + float3(camFwdX, camFwdY, camFwdZ) * v.z;
+}
 
 float3 ViewPos(int2 t);
 
@@ -91,7 +143,7 @@ float2 ScreenOf(float3 v) // pixel position of a camera-space point
 
 // reflection traced in this frame's depth: the reflected direction drawn in the roughness lobe (GGX, turned every frame: the upscaler
 // averages the lobe), marched toward the far end, the first point behind the depth surface. Weight 0: nothing found (off screen, hidden)
-float4 TraceReflection(int2 p, float3 P, float3 N, float rough, float noise)
+float4 TraceReflection(int2 p, float3 P, float3 N, float rough, float noise, out float3 R)
 {
     const float3 V = normalize(P);
     // half vector drawn around the normal (GGX, alpha = roughness squared)
@@ -101,7 +153,7 @@ float4 TraceReflection(int2 p, float3 P, float3 N, float rough, float noise)
     const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tx = normalize(cross(up, N)), ty = cross(N, tx);
     const float3 H = normalize(tx * (sinT * cos(ph)) + ty * (sinT * sin(ph)) + N * cosT);
-    float3 R = reflect(V, H);
+    R = reflect(V, H);
     if (dot(R, N) <= 0.0)
         R = reflect(V, N);
     // (toward the camera: the screen does not hold what is behind it)
@@ -256,6 +308,14 @@ float4 ps(float4 position : SV_Position) : SV_Target
     }
     const float3 game = c;
     float3 layers = 0;
+    // view: the world map seen from the camera (blocks of the scene, kept where the screen no longer shows them)
+    if (flags & 4096)
+    {
+        const float2 ndc = float2((p.x + 0.5) / width * 2.0 - 1.0, 1.0 - (p.y + 0.5) / height * 2.0);
+        const float3 dv = normalize(float3((ndc.x - jx) / p00, (ndc.y - jy) / p11, 1.0));
+        const float4 w = TraceWorld(float3(camX, camY, camZ), ToWorld(dv), 0.5);
+        return float4(w.w > 0 ? w.rgb : float3(0.02, 0.0, 0.04), 1);
+    }
     // occlusion from this frame's depth (everything on screen, Nanite's scenery included)
     float dark = 0;
     if (flags & 64)
@@ -323,14 +383,25 @@ float4 ps(float4 position : SV_Position) : SV_Target
         if (model != 0 && rough < roughMax && P.z < 200.0)
         {
             const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
-            const float4 hit = TraceReflection(p, P, N, rough, noise);
+            float3 Rv;
+            float4 hit = TraceReflection(p, P, N, rough, noise, Rv);
             if (counted && hit.w > 0)
                 mvCheck.InterlockedAdd(40, 1);
             if (flags & 1024)
                 return float4(1, hit.w, 0, 1);
+            float3 reflected = 0;
+            if (hit.w > 0)
+                reflected = SampleColour(cur, hit.xy);
+            else if (flags & 2048)
+            {
+                // not on screen: the world map (what was seen before, behind the camera, beside it)
+                const float3 o = float3(camX, camY, camZ) + ToWorld(P + N * (0.05 + 0.002 * P.z));
+                const float4 w = TraceWorld(o, normalize(ToWorld(Rv)), 0.35);
+                if (w.w > 0)
+                    reflected = w.rgb, hit.w = 0.85;
+            }
             if (hit.w > 0)
             {
-                const float3 reflected = SampleColour(cur, hit.xy);
                 // (wet: water's own reflectance, 0.02, over the surface's)
                 const float f0 = lerp(lerp(0.08 * specular, 0.9, metal), 0.02, wet * facingUp * (1.0 - metal));
                 const float cosV = saturate(dot(-normalize(P), N));

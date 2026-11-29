@@ -536,6 +536,21 @@ void OnUeCamPush(command_list*, shader_stage, pipeline_layout, uint32_t, const d
     }
 }
 
+// the view most bound so far in this present: the camera of the frame being recorded now (urti_inject.inl takes it when the game's
+// upscaler pass is recorded: the camera published at the present is the previous frame's)
+bool UeCurrentView(float* f)
+{
+    std::lock_guard<std::mutex> lock(g_ueVaMutex);
+    const UeView* best = nullptr;
+    for (const auto& [va, v] : g_ueViews)
+        if (!best || v.binds > best->binds)
+            best = &v;
+    if (!best)
+        return false;
+    std::memcpy(f, best->f, sizeof(best->f));
+    return true;
+}
+
 void UeCamPresent()
 {
     g_ueLearnBudget.store(64, std::memory_order_relaxed);
