@@ -24,6 +24,9 @@
 uint32_t g_injMode = 0; // 0 off, 1 test, 2 composite
 float g_injMvScale[2] = { 1.0f, 1.0f };
 uint32_t g_injFlags = 0; // inject_flags=: 8 surface cache colours in reflections, 16 URTI's layers only (red mask, green reflection weight, blue bounce)
+float g_injOcclusion = 1.0f, g_injRefl = 1.0f; // inject_occlusion=, inject_refl=: multipliers of the shadow / occlusion and of the reflections
+bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
+// These five are read again while the game runs (urti.ini checked every 60 presents): tuned on a still image, without restarting
 std::mutex g_injMutex;
 struct InjMark
 {
@@ -66,7 +69,12 @@ struct InjGpu
     uint64_t colourBytes = 0, motionBytes = 0;
     uint32_t colourW = 0, colourH = 0, cur = 0;
     bool prevValid = false;
+    ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3];
+    bool mvReadbackFull[3] = {};
+    uint64_t mvSums[6] = {}; // accumulated over the frames where the camera moves
+    uint32_t mvFrames = 0;
 } g_inj;
+bool g_injMvFromIni = false; // inject_mv= given: no automatic choice
 
 bool InjColourFormat(format f) { return f == format::r11g11b10_float || f == format::r16g16b16a16_float || f == format::r16g16b16a16_typeless; }
 
@@ -131,12 +139,15 @@ void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOUR
     l->ResourceBarrier(1, &x);
 }
 
-ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants)
+ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants, bool uav = false)
 {
-    std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1);
+    std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1 + (uav ? 1 : 0));
     for (uint32_t i = 0; i < srvs; i++)
         ps[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, ps[i].Descriptor.ShaderRegister = i, ps[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    ps[srvs].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, ps[srvs].Constants.Num32BitValues = constants, ps[srvs].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    if (uav)
+        ps[srvs].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, ps[srvs].Descriptor.ShaderRegister = 1, ps[srvs].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; // (u0: the render target)
+    D3D12_ROOT_PARAMETER& c = ps.back();
+    c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, c.Constants.Num32BitValues = constants, c.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rd = { UINT(ps.size()), ps.data(), 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
     ComPtr<ID3DBlob> blob, error;
     ComPtr<ID3D12RootSignature> rs;
@@ -157,7 +168,25 @@ bool InjCreate(ID3D12CommandQueue* queue)
         return false;
     ID3D12Device* d = g_inj.device.Get();
     g_inj.rs = InjRootSignature(d, 0, 4);
-    g_inj.rsComposite = InjRootSignature(d, 7, 20);
+    g_inj.rsComposite = InjRootSignature(d, 7, 20, true);
+    // motion vector check: sums on the GPU (UAV), zeros to restart them, read back three injections later
+    {
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, bd.Width = 256, bd.Height = 1, bd.DepthOrArraySize = 1, bd.MipLevels = 1, bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_inj.mvCheck))))
+            return false;
+        g_inj.mvZeros = MakeBuffer(d, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* z = nullptr;
+        if (!g_inj.mvZeros || FAILED(g_inj.mvZeros->Map(0, nullptr, &z)))
+            return false;
+        std::memset(z, 0, 256);
+        g_inj.mvZeros->Unmap(0, nullptr);
+        for (auto& r : g_inj.mvReadback)
+            if (!(r = MakeBuffer(d, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)))
+                return false;
+    }
     if (!g_inj.rs || !g_inj.rsComposite)
         return false;
     D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
@@ -225,6 +254,46 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         g_injBusy++;
         return nullptr; // the GPU is three injections behind: none this time, never a wait
     }
+    if (g_inj.mvReadbackFull[k])
+    {
+        g_inj.mvReadbackFull[k] = false;
+        const uint32_t* v = nullptr;
+        const D3D12_RANGE range = { 0, 24 };
+        if (SUCCEEDED(g_inj.mvReadback[k]->Map(0, &range, (void**)&v)) && v)
+        {
+            // only frames where the camera moves tell the conventions apart: there, the previous colour without motion differs
+            if (v[5] > 100 && v[0] > v[5] * 20)
+            {
+                for (int i = 0; i < 6; i++)
+                    g_inj.mvSums[i] += v[i];
+                g_inj.mvFrames++;
+            }
+            const D3D12_RANGE none = { 0, 0 };
+            g_inj.mvReadback[k]->Unmap(0, &none);
+        }
+        if (g_inj.mvFrames >= 60)
+        {
+            static const char* const kNames[5] = { "no motion", "pixels", "pixels reversed", "half-screen units, y down", "half-screen units reversed" };
+            double e[5];
+            int best = 1;
+            for (int i = 0; i < 5; i++)
+                e[i] = double(g_inj.mvSums[i]) / double(std::max<uint64_t>(g_inj.mvSums[5], 1)) / 1000.0;
+            for (int i = 2; i < 5; i++)
+                if (e[i] < e[best])
+                    best = i;
+            Log("URTI inject: motion vector check over %u moving frames (mean relative gap): no motion %.3f, pixels %.3f, pixels reversed %.3f, half-screen %.3f, half-screen reversed %.3f",
+                g_inj.mvFrames, e[0], e[1], e[2], e[3], e[4]);
+            if (!g_injMvFromIni && e[best] < 0.8 * e[0])
+            {
+                const float scales[5][2] = { { 0, 0 }, { 1, 1 }, { -1, -1 }, { 0.5f, -0.5f }, { -0.5f, 0.5f } };
+                const float sx = scales[best][0] * (best >= 3 ? float(g_inj.colourW) : 1.0f), sy = scales[best][1] * (best >= 3 ? float(g_inj.colourH) : 1.0f);
+                if (sx != g_injMvScale[0] || sy != g_injMvScale[1])
+                    Log("URTI inject: motion vectors taken as %s (scale %.4g, %.4g)", kNames[best], sx, sy);
+                g_injMvScale[0] = sx, g_injMvScale[1] = sy;
+            }
+            std::memset(g_inj.mvSums, 0, sizeof(g_inj.mvSums)), g_inj.mvFrames = 0;
+        }
+    }
     ID3D12Resource* colour = reinterpret_cast<ID3D12Resource*>(mark.colour);
     const D3D12_RESOURCE_DESC rd = colour->GetDesc();
     const DXGI_FORMAT f = rd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : rd.Format;
@@ -238,7 +307,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         std::lock_guard<std::mutex> lock(g_injInMutex);
         in = g_injIn;
     }
-    const bool inputs = composite && in.present && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
+    const bool inputs = composite && !g_injOff && in.present && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
     if (composite && !inputs)
         g_injNoInput++;
     D3D12_RENDER_TARGET_VIEW_DESC vd = {};
@@ -322,13 +391,21 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, pad[3];
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, in.maskWidth, in.maskHeight, in.maskPitch, in.albedoPitch,
-                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u), in.occlusion, in.reflStrength, in.bounceStrength,
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u), in.occlusion * g_injOcclusion, in.reflStrength * g_injRefl, in.bounceStrength,
                          g_injMvScale[0], g_injMvScale[1], { 0, 0, 0 } };
-                l->SetGraphicsRoot32BitConstants(7, 20, &cc, 0);
+                InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                l->CopyBufferRegion(g_inj.mvCheck.Get(), 0, g_inj.mvZeros.Get(), 0, 256);
+                InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                l->SetGraphicsRootUnorderedAccessView(7, g_inj.mvCheck->GetGPUVirtualAddress());
+                l->SetGraphicsRoot32BitConstants(8, 20, &cc, 0);
                 l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
                 l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 l->DrawInstanced(3, 1, 0, 0);
+                InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                l->CopyBufferRegion(g_inj.mvReadback[k].Get(), 0, g_inj.mvCheck.Get(), 0, 256);
+                InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g_inj.mvReadbackFull[k] = true;
                 g_injComposited++;
             }
             g_inj.prevValid = true, g_inj.cur ^= 1;
@@ -393,10 +470,50 @@ void InjInitQueue(command_queue* queue)
     PatchVtable(reinterpret_cast<void*>(queue->get_native()), 10, reinterpret_cast<void*>(&InjHookExecute), reinterpret_cast<void**>(&g_injExecute), "ExecuteCommandLists (injection)");
 }
 
+void InjReadIni(bool first)
+{
+    static FILETIME seen = {};
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    const std::string path = g_dir + "\\urti.ini";
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &a) || (!first && CompareFileTime(&a.ftLastWriteTime, &seen) == 0))
+        return;
+    seen = a.ftLastWriteTime;
+    uint32_t flags = 0;
+    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 1.0f;
+    bool off = false, mvGiven = false;
+    std::ifstream ini(path);
+    for (std::string line; std::getline(ini, line);)
+    {
+        if (first && line.rfind("inject_test=", 0) == 0 && std::atoi(line.c_str() + 12) != 0)
+            g_injMode = 1;
+        if (first && line.rfind("inject=", 0) == 0 && std::atoi(line.c_str() + 7) != 0)
+            g_injMode = 2;
+        if (line.rfind("inject_mv=", 0) == 0)
+            mvGiven = std::sscanf(line.c_str() + 10, "%f,%f", &mv[0], &mv[1]) == 2;
+        if (line.rfind("inject_flags=", 0) == 0)
+            flags = uint32_t(std::atoi(line.c_str() + 13));
+        if (line.rfind("inject_occlusion=", 0) == 0)
+            occ = float(std::atof(line.c_str() + 17));
+        if (line.rfind("inject_refl=", 0) == 0)
+            refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_off=", 0) == 0)
+            off = std::atoi(line.c_str() + 11) != 0;
+    }
+    g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off;
+    if (mvGiven || g_injMvFromIni)
+        g_injMvScale[0] = mv[0], g_injMvScale[1] = mv[1];
+    g_injMvFromIni = mvGiven;
+    if (!first && g_injMode)
+        Log("URTI inject: settings read again: %s, flags %u, motion vector scale %.3g, %.3g, occlusion x%.2f, reflections x%.2f", off ? "composite off" : "composite on", flags, mv[0],
+            mv[1], occ, refl);
+}
+
 void InjPresent(swapchain* swap)
 {
     if (!g_injMode)
         return;
+    if (g_injPresent.load() % 60 == 0)
+        InjReadIni(false);
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
@@ -408,18 +525,7 @@ void InjPresent(swapchain* swap)
 
 void InjRegister()
 {
-    std::ifstream ini(g_dir + "\\urti.ini");
-    for (std::string line; std::getline(ini, line);)
-    {
-        if (line.rfind("inject_test=", 0) == 0 && std::atoi(line.c_str() + 12) != 0)
-            g_injMode = 1;
-        if (line.rfind("inject=", 0) == 0 && std::atoi(line.c_str() + 7) != 0)
-            g_injMode = 2;
-        if (line.rfind("inject_mv=", 0) == 0)
-            std::sscanf(line.c_str() + 10, "%f,%f", &g_injMvScale[0], &g_injMvScale[1]);
-        if (line.rfind("inject_flags=", 0) == 0)
-            g_injFlags = uint32_t(std::atoi(line.c_str() + 13));
-    }
+    InjReadIni(true);
     if (!g_injMode)
         return;
     reshade::register_event<reshade::addon_event::barrier>(InjBarrier);

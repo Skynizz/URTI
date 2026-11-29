@@ -120,6 +120,9 @@ struct GbufferSet
     uint64_t draws = 0;
 };
 std::unordered_map<uint64_t, GbufferSet> g_gbufferSets; // key: the first target
+// a destroyed resource leaves the G-buffer and its candidate sets (Dawnwalker, 2026-11-29: the title screen's G-buffer, destroyed
+// when the game loaded, was still read by its address: access violation)
+void OnGbufferDestroyResource(device*, resource res);
 void LiveGbufferBarrier(command_list* cmd, uint32_t count, const resource* resources, const resource_usage* oldStates, const resource_usage* newStates);
 // live mode: marked draws of the current frame. The sun's shadow map and the screen see the
 // same meshes: pairs with the same signature give the sun direction every frame (GPU)
@@ -578,6 +581,21 @@ struct PipelineInfo
 };
 
 std::mutex g_mutex;
+
+void OnGbufferDestroyResource(device*, resource res)
+{
+    if (!res.handle)
+        return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (uint32_t k = 0; k < 8; k++)
+        if (g_liveGbuffer[k] == res.handle)
+        {
+            std::memset(g_liveGbuffer, 0, sizeof(g_liveGbuffer)), g_liveGbufferCount = 0;
+            break;
+        }
+    for (auto it = g_gbufferSets.begin(); it != g_gbufferSets.end();)
+        it = std::find(std::begin(it->second.targets), std::end(it->second.targets), res.handle) != std::end(it->second.targets) ? g_gbufferSets.erase(it) : std::next(it);
+}
 std::unordered_map<uint64_t, PipelineInfo> g_pipelines;
 std::atomic<uint32_t> g_pipelinesSeen{ 0 }, g_pipelinesUsable{ 0 }, g_shadowFailures{ 0 };
 
@@ -3272,6 +3290,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
             }
         }
         CamScanRegister();
+        reshade::register_event<reshade::addon_event::destroy_resource>(OnGbufferDestroyResource);
         FrameMapRegister();
         InjRegister();
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);

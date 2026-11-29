@@ -13,6 +13,9 @@ ByteAddressBuffer mask : register(t3);   // URTI: 1 lit, 0 shadowed or occluded 
 ByteAddressBuffer refl : register(t4);   // URTI: float4 per pixel: u, v, weight, smoothness (u < -0.5: colour of the surface cache; u = -0.25: none)
 ByteAddressBuffer bounce : register(t5); // URTI: light bounce, planes R, G, B (float, rows of maskPitch bytes)
 ByteAddressBuffer albedo : register(t6); // the surfaces' own colour, RGBA8 sRGB (rows of albedoPitch bytes)
+// motion vector check: on one pixel in 61, the previous colour brought by each convention of the vectors against this frame's colour
+// (sums of the luminance gap x 1000: 0 none, 1 pixels, 2 pixels reversed, 3 half-screen units with y down, 4 the same reversed; 5: pixels counted)
+RWByteAddressBuffer mvCheck : register(u1);
 
 cbuffer Constants : register(b0)
 {
@@ -72,6 +75,8 @@ void vs(uint id : SV_VertexID, out float4 position : SV_Position)
     position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
 float4 ps(float4 position : SV_Position) : SV_Target
 {
     const int2 p = int2(position.xy);
@@ -80,6 +85,19 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const int2 mp = clamp(int2(float2(p) * float2(mvWidth, mvHeight) / float2(width, height)), int2(0, 0), int2(mvWidth - 1, mvHeight - 1));
     const uint mvv = motion.Load(mp.y * mvPitch + mp.x * 4);
     const float2 mv = float2(f16tof32(mvv), f16tof32(mvv >> 16));
+    if ((flags & 1) && uint(p.x + p.y * 7) % 61 == 0)
+    {
+        const float2 scales[5] = { float2(0, 0), float2(1, 1), float2(-1, -1), float2(0.5 * width, -0.5 * height), float2(-0.5 * width, 0.5 * height) };
+        const float l = Luma(c);
+        // (relative gap, bright and dark areas alike; capped: a disocclusion counts as one)
+        [unroll] for (uint k = 0; k < 5; k++)
+        {
+            const float2 at = float2(p) + 0.5 + mv * scales[k];
+            const float g = all(at >= 0.0) && all(at < float2(width, height)) ? min(abs(Luma(SampleColour(prev, at)) - l) / (l + 0.02), 1.0) : 1.0;
+            mvCheck.InterlockedAdd(k * 4, uint(g * 1000.0));
+        }
+        mvCheck.InterlockedAdd(20, 1);
+    }
     const float2 q = (float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)) * float2(maskWidth, maskHeight) / float2(width, height);
     const bool inside = all(q >= 0.0) && all(q < float2(maskWidth, maskHeight));
     if (!inside)
