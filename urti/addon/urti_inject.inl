@@ -6,27 +6,53 @@
 // (its submission split in two). Nothing of the game's state is touched (state does not carry from one list to the next), the colour is
 // still a render target there, and whatever URTI adds goes through the upscaler, the tonemapping and the user interface like the game's own
 // light: no interface in the reflections, the upscaler's temporal accumulation over URTI's noise, frame generation on a finished image.
+// Checked in game on 2026-11-29 (inject_test=1): the tint went through DLSS, the user interface stayed untouched.
 //
 // Recognised in each list as it is recorded (barrier): a display-sized texture becoming unordered access, with in the same call a
-// render-sized colour (R11G11B10 or R16G16B16A16 float) going from render target to shader resource. First such list of each present only.
-// urti.ini inject_test=1: the left half of that colour tinted red (inject_test.hlsl), to check the place in game.
+// render-sized colour (R11G11B10 or R16G16B16A16 float) going from render target to shader resource, and the render-sized motion vectors
+// (R16G16 float) becoming readable. First such list of each present only.
+//
+// urti.ini inject_test=1: the left half of that colour tinted red (inject_test.hlsl), to check the place.
+// urti.ini inject=1: URTI's composite there (inject_composite.hlsl) instead of on the presented image: the colour and the motion vectors are
+// copied, URTI's last computation (published by urti_live.inl into g_injIn) is brought onto this frame and applied in the scene's light.
+// inject_mv=sx,sy: motion vector scale to pixels (default 1,1: previous position = pixel + vector).
 
-#include "inject_test_vs.h" // g_inject_vs
-#include "inject_test_ps.h" // g_inject_ps
+#include "inject_test_vs.h"      // g_inject_vs
+#include "inject_test_ps.h"      // g_inject_ps
+#include "inject_composite_ps.h" // g_inject_composite_ps
 
-bool g_injTest = false;
+uint32_t g_injMode = 0; // 0 off, 1 test, 2 composite
+float g_injMvScale[2] = { 1.0f, 1.0f };
+uint32_t g_injFlags = 0; // inject_flags=: 8 surface cache colours in reflections, 16 URTI's layers only (red mask, green reflection weight, blue bounce)
 std::mutex g_injMutex;
-std::unordered_map<uint64_t, uint64_t> g_injMarks; // native list -> colour before the upscaler (ID3D12Resource*)
+struct InjMark
+{
+    uint64_t colour = 0, motion = 0;
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON;
+};
+std::unordered_map<uint64_t, InjMark> g_injMarks; // native list -> what its barriers announce
 std::atomic<uint32_t> g_injScreenW{ 0 }, g_injScreenH{ 0 }, g_injPresent{ 0 };
 uint32_t g_injDonePresent = ~0u;
-std::atomic<uint64_t> g_injMarked{ 0 }, g_injDone{ 0 }, g_injBusy{ 0 }, g_injRefused{ 0 };
+std::atomic<uint64_t> g_injMarked{ 0 }, g_injDone{ 0 }, g_injBusy{ 0 }, g_injRefused{ 0 }, g_injComposited{ 0 }, g_injNoInput{ 0 };
 std::mutex g_injGpuMutex; // URTI's list and its allocators
+
+// URTI's last computation, published by urti_live.inl (buffers left in the shader resource state)
+struct InjInputs
+{
+    ComPtr<ID3D12Resource> mask, refl, bounce, albedo;
+    uint64_t maskBytes = 0, reflBytes = 0, bounceBytes = 0, albedoBytes = 0;
+    uint32_t maskWidth = 0, maskHeight = 0, maskPitch = 0, albedoPitch = 0;
+    bool hasRefl = false, hasBounce = false;
+    float occlusion = 0, reflStrength = 0, bounceStrength = 0;
+    uint32_t present = 0; // present of the publication (0: never)
+} g_injIn;
+std::mutex g_injInMutex;
 
 struct InjGpu
 {
     ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12RootSignature> rs;
-    std::map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> pso;
+    ComPtr<ID3D12RootSignature> rs, rsComposite;
+    std::map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> pso, psoComposite;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     ComPtr<ID3D12CommandAllocator> alloc[3];
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -34,50 +60,90 @@ struct InjGpu
     uint64_t fenceValue = 0, allocDone[3] = {};
     uint32_t next = 0;
     bool failed = false;
+    // copies of the colour (two: this frame's and the previous one's) and of the motion vectors
+    ComPtr<ID3D12Resource> colour[2], motion;
+    D3D12_RESOURCE_STATES colourState[2] = { D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST }, motionState = D3D12_RESOURCE_STATE_COPY_DEST;
+    uint64_t colourBytes = 0, motionBytes = 0;
+    uint32_t colourW = 0, colourH = 0, cur = 0;
+    bool prevValid = false;
 } g_inj;
 
 bool InjColourFormat(format f) { return f == format::r11g11b10_float || f == format::r16g16b16a16_float || f == format::r16g16b16a16_typeless; }
 
+// ReShade's resource usage values are Direct3D 12's states, except "general"
+D3D12_RESOURCE_STATES InjState(resource_usage u)
+{
+    return u == resource_usage::general ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATES(uint32_t(u) & 0x7FFFFFFF);
+}
+
 void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const resource_usage* before, const resource_usage* after)
 {
-    if (!g_injTest || g_engine.load(std::memory_order_relaxed) != Engine::unreal)
+    if (!g_injMode || g_engine.load(std::memory_order_relaxed) != Engine::unreal)
         return;
     const uint32_t sw = g_injScreenW.load(std::memory_order_relaxed), sh = g_injScreenH.load(std::memory_order_relaxed);
     if (!sw || count < 2)
         return;
     device* dev = cmd->get_device();
     bool output = false;
-    uint64_t colour = 0;
+    InjMark mark;
     for (uint32_t i = 0; i < count; i++)
     {
         // (unordered access barriers with no resource: all of them; aliasing barriers)
         if (!res[i].handle || before[i] == after[i])
             continue;
         const bool toUav = after[i] == resource_usage::unordered_access;
-        const bool rtToSrv = (before[i] & resource_usage::render_target) != 0 && (after[i] & resource_usage::shader_resource) != 0;
-        if (!toUav && !rtToSrv)
+        const bool toSrv = (after[i] & resource_usage::shader_resource) != 0;
+        if (!toUav && !toSrv)
             continue;
         const resource_desc d = dev->get_resource_desc(res[i]);
         if (d.type != resource_type::texture_2d)
             continue;
+        const bool renderSized = d.texture.width < sw && d.texture.width * 4 >= sw;
         if (toUav && d.texture.width == sw && d.texture.height == sh)
             output = true;
-        else if (rtToSrv && d.texture.width < sw && d.texture.width * 2 >= sw / 2 && InjColourFormat(d.texture.format))
-            colour = res[i].handle;
+        else if (toSrv && renderSized && (before[i] & resource_usage::render_target) != 0 && InjColourFormat(d.texture.format))
+            mark.colour = res[i].handle;
+        else if (toSrv && renderSized && d.texture.format == format::r16g16_float)
+            mark.motion = res[i].handle, mark.motionState = InjState(before[i]);
     }
-    if (!output || !colour)
+    if (!output || !mark.colour)
         return;
     std::lock_guard<std::mutex> lock(g_injMutex);
-    g_injMarks[cmd->get_native()] = colour;
+    g_injMarks[cmd->get_native()] = mark;
     g_injMarked++;
 }
 
 void InjReset(command_list* cmd)
 {
-    if (!g_injTest)
+    if (!g_injMode)
         return;
     std::lock_guard<std::mutex> lock(g_injMutex);
     g_injMarks.erase(cmd->get_native());
+}
+
+void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
+{
+    if (a == b)
+        return;
+    D3D12_RESOURCE_BARRIER x = {};
+    x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    x.Transition.pResource = r, x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, x.Transition.StateBefore = a, x.Transition.StateAfter = b;
+    l->ResourceBarrier(1, &x);
+}
+
+ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants)
+{
+    std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1);
+    for (uint32_t i = 0; i < srvs; i++)
+        ps[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, ps[i].Descriptor.ShaderRegister = i, ps[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    ps[srvs].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, ps[srvs].Constants.Num32BitValues = constants, ps[srvs].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd = { UINT(ps.size()), ps.data(), 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    ComPtr<ID3DBlob> blob, error;
+    ComPtr<ID3D12RootSignature> rs;
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+        FAILED(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs))))
+        return nullptr;
+    return rs;
 }
 
 bool InjCreate(ID3D12CommandQueue* queue)
@@ -90,14 +156,9 @@ bool InjCreate(ID3D12CommandQueue* queue)
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&g_inj.device))))
         return false;
     ID3D12Device* d = g_inj.device.Get();
-    D3D12_ROOT_PARAMETER p = {};
-    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p.Constants.Num32BitValues = 4;
-    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC rd = { 1, &p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
-    ComPtr<ID3DBlob> blob, error;
-    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
-        FAILED(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_inj.rs))))
+    g_inj.rs = InjRootSignature(d, 0, 4);
+    g_inj.rsComposite = InjRootSignature(d, 7, 20);
+    if (!g_inj.rs || !g_inj.rsComposite)
         return false;
     D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_inj.rtvHeap))))
@@ -114,17 +175,19 @@ bool InjCreate(ID3D12CommandQueue* queue)
     return true;
 }
 
-ID3D12PipelineState* InjPso(DXGI_FORMAT f)
+// test: destination times source (left half tinted); composite: replaces the colour
+ID3D12PipelineState* InjPso(DXGI_FORMAT f, bool composite)
 {
-    if (const auto it = g_inj.pso.find(f); it != g_inj.pso.end())
+    auto& cache = composite ? g_inj.psoComposite : g_inj.pso;
+    if (const auto it = cache.find(f); it != cache.end())
         return it->second.Get();
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-    pd.pRootSignature = g_inj.rs.Get();
+    pd.pRootSignature = composite ? g_inj.rsComposite.Get() : g_inj.rs.Get();
     pd.VS = { g_inject_vs, sizeof(g_inject_vs) };
-    pd.PS = { g_inject_ps, sizeof(g_inject_ps) };
+    pd.PS = composite ? D3D12_SHADER_BYTECODE{ g_inject_composite_ps, sizeof(g_inject_composite_ps) } : D3D12_SHADER_BYTECODE{ g_inject_ps, sizeof(g_inject_ps) };
     D3D12_RENDER_TARGET_BLEND_DESC& b = pd.BlendState.RenderTarget[0];
-    b.BlendEnable = TRUE;
-    b.SrcBlend = D3D12_BLEND_ZERO, b.DestBlend = D3D12_BLEND_SRC_COLOR, b.BlendOp = D3D12_BLEND_OP_ADD; // destination times source
+    b.BlendEnable = composite ? FALSE : TRUE;
+    b.SrcBlend = D3D12_BLEND_ZERO, b.DestBlend = D3D12_BLEND_SRC_COLOR, b.BlendOp = D3D12_BLEND_OP_ADD;
     b.SrcBlendAlpha = D3D12_BLEND_ZERO, b.DestBlendAlpha = D3D12_BLEND_ONE, b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
     pd.SampleMask = UINT_MAX;
@@ -134,17 +197,27 @@ ID3D12PipelineState* InjPso(DXGI_FORMAT f)
     pd.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pso;
     if (FAILED(g_inj.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))))
-    {
         Log("URTI inject: pipeline refused for format %d", int(f));
-        g_inj.pso[f] = nullptr;
-        return nullptr;
-    }
-    g_inj.pso[f] = pso;
+    cache[f] = pso;
     return pso.Get();
 }
 
+// buffer copy of a texture (footprint of subresource 0); false if it cannot be made
+bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_STATES& state, ID3D12Resource* tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp)
+{
+    const D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    UINT64 total = 0;
+    g_inj.device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    if (!buf || bytes < total)
+    {
+        buf = MakeBuffer(g_inj.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        bytes = buf ? total : 0, state = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
+    return buf != nullptr;
+}
+
 // URTI's list, on the colour (in the render target state)
-ID3D12CommandList* InjRecord(ID3D12Resource* colour)
+ID3D12CommandList* InjRecord(const InjMark& mark)
 {
     const uint32_t k = g_inj.next % 3;
     if (g_inj.fence->GetCompletedValue() < g_inj.allocDone[k])
@@ -152,11 +225,22 @@ ID3D12CommandList* InjRecord(ID3D12Resource* colour)
         g_injBusy++;
         return nullptr; // the GPU is three injections behind: none this time, never a wait
     }
+    ID3D12Resource* colour = reinterpret_cast<ID3D12Resource*>(mark.colour);
     const D3D12_RESOURCE_DESC rd = colour->GetDesc();
     const DXGI_FORMAT f = rd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : rd.Format;
-    ID3D12PipelineState* pso = InjPso(f);
+    const bool composite = g_injMode == 2;
+    ID3D12PipelineState* pso = InjPso(f, composite);
     if (!pso)
         return nullptr;
+    // URTI's last computation
+    InjInputs in;
+    {
+        std::lock_guard<std::mutex> lock(g_injInMutex);
+        in = g_injIn;
+    }
+    const bool inputs = composite && in.present && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
+    if (composite && !inputs)
+        g_injNoInput++;
     D3D12_RENDER_TARGET_VIEW_DESC vd = {};
     vd.Format = f, vd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_inj.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -164,15 +248,92 @@ ID3D12CommandList* InjRecord(ID3D12Resource* colour)
     if (FAILED(g_inj.alloc[k]->Reset()) || FAILED(g_inj.list->Reset(g_inj.alloc[k].Get(), pso)))
         return nullptr;
     ID3D12GraphicsCommandList* l = g_inj.list.Get();
-    l->SetGraphicsRootSignature(g_inj.rs.Get());
-    const float c[4] = { float(rd.Width), float(rd.Height), 1.0f, 0.0f };
-    l->SetGraphicsRoot32BitConstants(0, 4, c, 0);
-    l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     const D3D12_VIEWPORT vp = { 0, 0, float(rd.Width), float(rd.Height), 0, 1 };
     const D3D12_RECT sc = { 0, 0, LONG(rd.Width), LONG(rd.Height) };
-    l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
-    l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    l->DrawInstanced(3, 1, 0, 0);
+    if (!composite)
+    {
+        l->SetGraphicsRootSignature(g_inj.rs.Get());
+        const float c[4] = { float(rd.Width), float(rd.Height), 1.0f, 0.0f };
+        l->SetGraphicsRoot32BitConstants(0, 4, c, 0);
+        l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
+        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l->DrawInstanced(3, 1, 0, 0);
+    }
+    else
+    {
+        // 1. copies: this frame's colour (the source of the next frame's reflections, and this pass's input) and the motion vectors
+        if (g_inj.colourW != rd.Width || g_inj.colourH != rd.Height)
+            g_inj.prevValid = false, g_inj.colourW = uint32_t(rd.Width), g_inj.colourH = rd.Height;
+        const uint32_t cur = g_inj.cur;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT cfp = {}, mfp = {};
+        ID3D12Resource* motion = reinterpret_cast<ID3D12Resource*>(mark.motion);
+        // both colour copies the same size (the previous one is read with this frame's layout: a smaller one read past its end brings the GPU down)
+        UINT64 colourTotal = 0;
+        g_inj.device->GetCopyableFootprints(&rd, 0, 1, 0, &cfp, nullptr, nullptr, &colourTotal);
+        if (g_inj.colourBytes < colourTotal)
+        {
+            for (int k2 = 0; k2 < 2; k2++)
+                g_inj.colour[k2] = MakeBuffer(g_inj.device.Get(), colourTotal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST), g_inj.colourState[k2] = D3D12_RESOURCE_STATE_COPY_DEST;
+            g_inj.colourBytes = g_inj.colour[0] && g_inj.colour[1] ? colourTotal : 0;
+            g_inj.prevValid = false;
+        }
+        const bool copies = g_inj.colourBytes >= colourTotal && motion && InjCopyTarget(g_inj.motion, g_inj.motionBytes, g_inj.motionState, motion, mfp);
+        if (copies)
+        {
+            InjTransition(l, g_inj.colour[cur].Get(), g_inj.colourState[cur], D3D12_RESOURCE_STATE_COPY_DEST);
+            InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+            dst.pResource = g_inj.colour[cur].Get(), dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, dst.PlacedFootprint = cfp;
+            src.pResource = colour, src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src.SubresourceIndex = 0;
+            l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            InjTransition(l, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            InjTransition(l, g_inj.colour[cur].Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+            g_inj.colourState[cur] = read;
+            {
+                InjTransition(l, g_inj.motion.Get(), g_inj.motionState, D3D12_RESOURCE_STATE_COPY_DEST);
+                InjTransition(l, motion, mark.motionState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                dst.pResource = g_inj.motion.Get(), dst.PlacedFootprint = mfp;
+                src.pResource = motion;
+                l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                InjTransition(l, motion, D3D12_RESOURCE_STATE_COPY_SOURCE, mark.motionState);
+                InjTransition(l, g_inj.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+                g_inj.motionState = read;
+            }
+            // 2. URTI's composite over the colour
+            if (inputs)
+            {
+                const bool prev = g_inj.prevValid && g_inj.colour[cur ^ 1] && g_inj.colourState[cur ^ 1] == read;
+                const bool refl = in.hasRefl && in.refl && in.reflStrength > 0;
+                const bool bounce = in.hasBounce && in.bounce && in.albedo && in.bounceStrength > 0;
+                ID3D12Resource* any = in.mask.Get();
+                l->SetGraphicsRootSignature(g_inj.rsComposite.Get());
+                l->SetGraphicsRootShaderResourceView(0, g_inj.colour[cur]->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(1, (prev ? g_inj.colour[cur ^ 1] : g_inj.colour[cur])->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(2, g_inj.motion->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(3, in.mask->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(4, (refl ? in.refl.Get() : any)->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(5, (bounce ? in.bounce.Get() : any)->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(6, (bounce ? in.albedo.Get() : any)->GetGPUVirtualAddress());
+                struct
+                {
+                    uint32_t width, height, curPitch, colourFormat, mvPitch, mvWidth, mvHeight, maskWidth, maskHeight, maskPitch, albedoPitch, flags;
+                    float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, pad[3];
+                } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
+                         mfp.Footprint.Height, in.maskWidth, in.maskHeight, in.maskPitch, in.albedoPitch,
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u), in.occlusion, in.reflStrength, in.bounceStrength,
+                         g_injMvScale[0], g_injMvScale[1], { 0, 0, 0 } };
+                l->SetGraphicsRoot32BitConstants(7, 20, &cc, 0);
+                l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
+                l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l->DrawInstanced(3, 1, 0, 0);
+                g_injComposited++;
+            }
+            g_inj.prevValid = true, g_inj.cur ^= 1;
+        }
+    }
     if (FAILED(l->Close()))
         return nullptr;
     g_inj.next++;
@@ -184,15 +345,15 @@ PFN_InjExecute g_injExecute = nullptr;
 void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
 {
     UINT at = count;
-    uint64_t colour = 0;
-    if (g_injTest && count)
+    InjMark mark;
+    if (g_injMode && count)
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
         if (!g_injMarks.empty())
             for (UINT i = 0; i < count && at == count; i++)
                 if (const auto it = g_injMarks.find(reinterpret_cast<uint64_t>(lists[i])); it != g_injMarks.end())
                 {
-                    colour = it->second, at = i;
+                    mark = it->second, at = i;
                     g_injMarks.erase(it);
                 }
         // once per present, on the graphics queue
@@ -209,7 +370,7 @@ void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3
         g_injExecute(queue, count, lists);
         return;
     }
-    ID3D12CommandList* ours = InjRecord(reinterpret_cast<ID3D12Resource*>(colour));
+    ID3D12CommandList* ours = InjRecord(mark);
     if (!ours)
     {
         g_injExecute(queue, count, lists);
@@ -227,33 +388,42 @@ void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3
 void InjInitQueue(command_queue* queue)
 {
     static std::atomic<bool> done{ false };
-    if (!g_injTest || queue->get_device()->get_api() != device_api::d3d12 || done.exchange(true))
+    if (!g_injMode || queue->get_device()->get_api() != device_api::d3d12 || done.exchange(true))
         return;
     PatchVtable(reinterpret_cast<void*>(queue->get_native()), 10, reinterpret_cast<void*>(&InjHookExecute), reinterpret_cast<void**>(&g_injExecute), "ExecuteCommandLists (injection)");
 }
 
 void InjPresent(swapchain* swap)
 {
-    if (!g_injTest)
+    if (!g_injMode)
         return;
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
     if (p % 600 == 0)
-        Log("URTI inject: %llu lists marked, %llu injections, %llu skipped (GPU behind), %llu refused (twice in a present or another queue)", (unsigned long long)g_injMarked.load(),
-            (unsigned long long)g_injDone.load(), (unsigned long long)g_injBusy.load(), (unsigned long long)g_injRefused.load());
+        Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
+            (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
+            (unsigned long long)g_injBusy.load(), (unsigned long long)g_injRefused.load());
 }
 
 void InjRegister()
 {
     std::ifstream ini(g_dir + "\\urti.ini");
     for (std::string line; std::getline(ini, line);)
-        if (line.rfind("inject_test=", 0) == 0)
-            g_injTest = std::atoi(line.c_str() + 12) != 0;
-    if (!g_injTest)
+    {
+        if (line.rfind("inject_test=", 0) == 0 && std::atoi(line.c_str() + 12) != 0)
+            g_injMode = 1;
+        if (line.rfind("inject=", 0) == 0 && std::atoi(line.c_str() + 7) != 0)
+            g_injMode = 2;
+        if (line.rfind("inject_mv=", 0) == 0)
+            std::sscanf(line.c_str() + 10, "%f,%f", &g_injMvScale[0], &g_injMvScale[1]);
+        if (line.rfind("inject_flags=", 0) == 0)
+            g_injFlags = uint32_t(std::atoi(line.c_str() + 13));
+    }
+    if (!g_injMode)
         return;
     reshade::register_event<reshade::addon_event::barrier>(InjBarrier);
     reshade::register_event<reshade::addon_event::reset_command_list>(InjReset);
     reshade::register_event<reshade::addon_event::init_command_queue>(InjInitQueue);
-    Log("URTI inject: test on (left half of the colour before the upscaler tinted red)");
+    Log("URTI inject: %s before the game's upscaler (motion vector scale %.3g, %.3g)", g_injMode == 1 ? "test (left half tinted red)" : "URTI's composite", g_injMvScale[0], g_injMvScale[1]);
 }
