@@ -120,6 +120,11 @@ struct GbufferSet
     uint64_t draws = 0;
 };
 std::unordered_map<uint64_t, GbufferSet> g_gbufferSets; // key: the first target
+// Unreal Engine's render graph draws each frame into one of several sets of G-buffer textures, alternating: every set with the chosen one's
+// formats counts as the same G-buffer, target by target (resource -> its place). Only one set was copied: the material and the normals were
+// copied one frame in two or three (Dawnwalker, 2026-11-29: the reflections from the depth had their material 40 % of the time)
+std::unordered_map<uint64_t, uint32_t> g_gbufferPlace;
+DXGI_FORMAT g_liveGbufferFormats[8] = {};
 // a destroyed resource leaves the G-buffer and its candidate sets (Dawnwalker, 2026-11-29: the title screen's G-buffer, destroyed
 // when the game loaded, was still read by its address: access violation)
 void OnGbufferDestroyResource(device*, resource res);
@@ -595,6 +600,7 @@ void OnGbufferDestroyResource(device*, resource res)
         }
     for (auto it = g_gbufferSets.begin(); it != g_gbufferSets.end();)
         it = std::find(std::begin(it->second.targets), std::end(it->second.targets), res.handle) != std::end(it->second.targets) ? g_gbufferSets.erase(it) : std::next(it);
+    g_gbufferPlace.erase(res.handle);
 }
 std::unordered_map<uint64_t, PipelineInfo> g_pipelines;
 std::atomic<uint32_t> g_pipelinesSeen{ 0 }, g_pipelinesUsable{ 0 }, g_shadowFailures{ 0 };
@@ -1121,8 +1127,19 @@ void OnBindRenderTargets(command_list* cmd, uint32_t count, const resource_view*
             GbufferSet& set = g_gbufferSets[targets[0]];
             if (std::min<uint32_t>(count, 8) >= set.count)
             {
+                const bool changed = set.count != std::min<uint32_t>(count, 8) || std::memcmp(set.targets, targets, sizeof(targets)) != 0;
                 std::memcpy(set.targets, targets, sizeof(targets));
                 set.count = std::min<uint32_t>(count, 8);
+                // the chosen G-buffer's formats: the same G-buffer in another of the render graph's textures
+                if (changed && g_liveGbufferCount && set.count == g_liveGbufferCount)
+                {
+                    bool same = true;
+                    for (uint32_t k = 0; k < set.count && same; k++)
+                        same = set.targets[k] && reinterpret_cast<ID3D12Resource*>(set.targets[k])->GetDesc().Format == g_liveGbufferFormats[k];
+                    if (same)
+                        for (uint32_t k = 0; k < set.count; k++)
+                            g_gbufferPlace[set.targets[k]] = k;
+                }
             }
             st.gbufferSet = targets[0];
         }
@@ -2664,6 +2681,19 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
                 (unsigned long long)best->draws, g_gbufferSets.size());
             std::memcpy(g_liveGbuffer, best->targets, sizeof(g_liveGbuffer));
             g_liveGbufferCount = best->count;
+            // (formats kept: the other sets with these formats are the same G-buffer)
+            const bool sameFormats = [&] {
+                for (uint32_t k = 0; k < best->count; k++)
+                    if (!best->targets[k] || reinterpret_cast<ID3D12Resource*>(best->targets[k])->GetDesc().Format != g_liveGbufferFormats[k])
+                        return false;
+                return true;
+            }();
+            if (!sameFormats)
+                g_gbufferPlace.clear();
+            for (uint32_t k = 0; k < 8; k++)
+                g_liveGbufferFormats[k] = k < best->count && best->targets[k] ? reinterpret_cast<ID3D12Resource*>(best->targets[k])->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+            for (uint32_t k = 0; k < best->count; k++)
+                g_gbufferPlace[best->targets[k]] = k;
         }
         if (best || g.frame % 30 == 0)
             for (auto it = g_gbufferSets.begin(); it != g_gbufferSets.end();)

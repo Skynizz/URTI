@@ -1596,14 +1596,22 @@ void LiveGbufferBarrier(command_list* cmd, uint32_t count, const resource* resou
     uint64_t target = 0, motionTarget = 0, albedoTarget = 0, normalTarget = 0, gnTarget = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        // the G-buffer's place k: the chosen set's target, or the one of another set with its formats that this barrier finishes
+        // (Unreal Engine alternates between several sets of textures)
+        const auto place = [&](uint32_t k) {
+            for (uint32_t i = 0; i < count; i++)
+                if (const auto it = g_gbufferPlace.find(resources[i].handle); it != g_gbufferPlace.end() && it->second == k)
+                    return resources[i].handle;
+            return g_liveGbuffer[k];
+        };
         if (live.gnMode && live.gnSlot >= 0 && uint32_t(live.gnSlot) < g_liveGbufferCount)
-            gnTarget = g_liveGbuffer[live.gnSlot];
+            gnTarget = place(uint32_t(live.gnSlot));
         if (live.materialSlot < g_liveGbufferCount && live.reflStrength > 0)
-            target = g_liveGbuffer[live.materialSlot];
+            target = place(live.materialSlot);
         // the surfaces' own colour (first G-buffer target): light bounce
         if (g_liveGbufferCount >= 3 && live.giStrength > 0 && live.aoAmount > 0)
             // (Unreal Engine: target 0 is the scene's colour, the base colour is GBufferC, target 3)
-            albedoTarget = g_liveGbuffer[g_engine.load() == Engine::unreal && g_liveGbufferCount >= 4 ? 3 : 0], normalTarget = live.personMask ? g_liveGbuffer[1] : 0;
+            albedoTarget = place(g_engine.load() == Engine::unreal && g_liveGbufferCount >= 4 ? 3 : 0), normalTarget = live.personMask ? place(1) : 0;
         // motion vectors: a G-buffer target with two 16-bit floats (the n-th if there are several)
         uint64_t candidates[8] = {};
         uint32_t found = 0;
