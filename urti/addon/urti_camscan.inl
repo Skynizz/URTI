@@ -363,9 +363,117 @@ void CamReaderInstall(void* device)
         PatchVtable(device, 17, reinterpret_cast<void*>(&HookCreateCbv), reinterpret_cast<void**>(&g_createCbv), "CreateConstantBufferView");
 }
 
+// Unreal Engine study (urti.ini ue_dump=1): four bursts of 90 presents, a minute apart, in which every constant buffer bound
+// directly to the root is saved (first binding of each root parameter per present: the View uniform buffer holds the camera, the
+// world origin, the sun, the global distance field's clipmaps); and the big textures created (3D volumes, square atlases from 2048):
+// the global distance field and Lumen's surface cache. Files in ue_dump/ next to the add-on (tools/analyse/ue_dump.py)
+bool g_ueDump = false;
+std::mutex g_ueDumpMutex;
+uint32_t g_ueDumpPresent = 0, g_ueDumpBurst = 0;
+bool g_ueDumpActive = false;
+std::map<std::tuple<uint32_t, uint64_t, uint32_t>, FILE*> g_ueDumpFiles;   // (kind, layout, parameter) -> file of the burst
+std::set<std::tuple<uint32_t, uint64_t, uint32_t>> g_ueDumpDoneThisPresent;
+std::set<std::string> g_ueTexturesSeen;
+std::atomic<uint32_t> g_ueDumpPushes{ 0 }; // root constant buffer bindings in the present: few in menus
+
+void UeDumpTexture(const resource_desc& desc)
+{
+    if (!g_ueDump || (desc.type != resource_type::texture_3d && !(desc.type == resource_type::texture_2d && desc.texture.width >= 2048 && desc.texture.width == desc.texture.height)))
+        return;
+    char key[160];
+    std::snprintf(key, sizeof(key), "%s %ux%ux%u format %d mips %u usage 0x%x", desc.type == resource_type::texture_3d ? "3D" : "2D", desc.texture.width, desc.texture.height,
+                  unsigned(desc.texture.depth_or_layers), int(desc.texture.format), unsigned(desc.texture.levels), unsigned(desc.usage));
+    std::lock_guard<std::mutex> lock(g_ueDumpMutex);
+    if (g_ueTexturesSeen.size() < 300 && g_ueTexturesSeen.insert(key).second)
+        Log("URTI ue: texture %s", key);
+}
+
+void UeDumpPresent()
+{
+    if (!g_ueDump)
+        return;
+    std::lock_guard<std::mutex> lock(g_ueDumpMutex);
+    // (only presents of the game itself count: a menu binds few constant buffers)
+    if (g_ueDumpPushes.exchange(0) >= 500)
+        g_ueDumpPresent++;
+    g_ueDumpDoneThisPresent.clear();
+    // bursts at 3,000, 6,000, 9,000 and 12,000 presents (about half a minute apart at 90 per second), 90 presents each
+    const uint32_t at = g_ueDumpPresent % 3000;
+    const bool active = g_ueDumpPresent >= 3000 && g_ueDumpBurst < 4 && at < 90;
+    if (g_ueDumpActive && !active)
+    {
+        Log("URTI ue: burst %u done: %zu root parameters saved", g_ueDumpBurst, g_ueDumpFiles.size());
+        for (auto& [k, f] : g_ueDumpFiles)
+            std::fclose(f);
+        g_ueDumpFiles.clear();
+        g_ueDumpBurst++;
+    }
+    g_ueDumpActive = active;
+}
+
+void OnUeDumpPush(command_list*, shader_stage stages, pipeline_layout layout, uint32_t param, const descriptor_table_update& u)
+{
+    if (u.type != descriptor_type::constant_buffer || !u.count)
+        return;
+    g_ueDumpPushes.fetch_add(1, std::memory_order_relaxed);
+    if (!g_ueDumpActive)
+        return;
+    const buffer_range& b = *static_cast<const buffer_range*>(u.descriptors);
+    const uint32_t kind = (stages & shader_stage::all_compute) != 0 ? 1u : 0u;
+    const auto key = std::make_tuple(kind, layout.handle, param);
+    {
+        std::lock_guard<std::mutex> lock(g_ueDumpMutex);
+        if (!g_ueDumpActive || !g_ueDumpDoneThisPresent.insert(key).second || g_ueDumpDoneThisPresent.size() > 400)
+            return;
+    }
+    uint64_t va = 0;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_camVaMutex);
+        const auto it = g_camVaOfRes.find(b.buffer.handle);
+        if (it == g_camVaOfRes.end())
+            return;
+        va = it->second + b.offset;
+    }
+    // as much as the buffer holds, up to 16 KB
+    uint32_t size = 0;
+    const uint8_t* cpu = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_camVaMutex);
+        auto it = g_camByVa.upper_bound(va);
+        if (it == g_camByVa.begin())
+            return;
+        --it;
+        if (va >= it->first + it->second.size)
+            return;
+        size = uint32_t(std::min<uint64_t>(it->first + it->second.size - va, 16384));
+        if (b.size != UINT64_MAX && b.size)
+            size = uint32_t(std::min<uint64_t>(size, b.size));
+        cpu = it->second.ptr + (va - it->first);
+    }
+    alignas(16) static thread_local uint8_t buf[16384];
+    if (size < 16 || !CamRead(cpu, buf, size))
+        return;
+    std::lock_guard<std::mutex> lock(g_ueDumpMutex);
+    FILE*& f = g_ueDumpFiles[key];
+    if (!f)
+    {
+        const std::string dir = g_dir + "\\ue_dump";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        char name[128];
+        std::snprintf(name, sizeof(name), "\\burst%u_%s_l%llx_p%u.bin", g_ueDumpBurst, kind ? "compute" : "graphics", (unsigned long long)layout.handle, param);
+        f = std::fopen((dir + name).c_str(), "wb");
+        if (!f)
+            return;
+    }
+    const uint32_t header[2] = { g_ueDumpPresent, size };
+    std::fwrite(header, 4, 2, f);
+    std::fwrite(buf, 1, size, f);
+}
+
 void CamScanNoteResource(const resource_desc& desc, resource res)
 {
-    if ((!g_camCbvSize && !g_camOn.load(std::memory_order_relaxed)) || desc.type != resource_type::buffer || desc.buffer.size < 4096)
+    UeDumpTexture(desc);
+    if ((!g_camCbvSize && !g_camOn.load(std::memory_order_relaxed) && !g_ueDump) || desc.type != resource_type::buffer || desc.buffer.size < 4096)
         return;
     if (desc.heap != memory_heap::upload && desc.heap != memory_heap::custom && desc.heap != memory_heap::scratch)
         return;
@@ -374,7 +482,7 @@ void CamScanNoteResource(const resource_desc& desc, resource res)
     if (FAILED(r->Map(0, nullptr, &p)) || !p)
         return;
     const CamBuffer entry = { r, static_cast<const uint8_t*>(p), desc.buffer.size };
-    if (g_camCbvSize)
+    if (g_camCbvSize || g_ueDump)
     {
         const uint64_t va = r->GetGPUVirtualAddress();
         std::unique_lock<std::shared_mutex> lock(g_camVaMutex);
@@ -571,6 +679,7 @@ void CamScanThread(uint32_t index, uint32_t present)
 
 void CamScanPresent()
 {
+    UeDumpPresent();
     if (g_camCbvSize)
     {
         const uint32_t now = g_camPresentIndex.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -643,8 +752,19 @@ void CamScanRegister()
     // the reader: setting read here, the game's upload buffers are created from its start
     std::ifstream ini(g_dir + "\\urti.ini");
     for (std::string line; std::getline(ini, line);)
+    {
         if (line.rfind("camera_cb=", 0) == 0)
             g_camCbvSize = uint32_t(std::strtoul(line.c_str() + 10, nullptr, 10));
+        if (line.rfind("ue_dump=", 0) == 0)
+            g_ueDump = std::atoi(line.c_str() + 8) != 0;
+    }
+    if (g_ueDump)
+    {
+        if (!g_camCbvSize)
+            reshade::register_event<reshade::addon_event::destroy_resource>(OnCamDestroyResource);
+        reshade::register_event<reshade::addon_event::push_descriptors>(OnUeDumpPush);
+        Log("URTI ue: Unreal Engine study on (constant buffers in four bursts, big textures)");
+    }
     g_camSizeNow.store(g_camCbvSize);
     if (g_camCbvSize)
     {
