@@ -28,6 +28,7 @@ float g_injOcclusion = 1.0f, g_injRefl = 0.0f; // inject_occlusion=, inject_refl
 float g_injDarkMax = 0.5f;                      // inject_dark_max=: the most light the shadow / occlusion may remove
 float g_injAo = 0.7f, g_injAoRadius = 1.0f, g_injAoFade[2] = { 15.0f, 60.0f }; // inject_ao=, inject_ao_radius= (m), inject_ao_fade=start,end (m): occlusion from the depth
 float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: reflections traced in the depth (strength, roughest surface reflecting)
+float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
 // the player's switch: ReShade's effects on, the URTI technique ticked, the "URTI" box of its menu (F7 too); set by urti_live.inl
 std::atomic<bool> g_injUserOn{ true };
@@ -92,7 +93,7 @@ struct InjGpu
     uint32_t frameIndex = 0;
     uint32_t colourW = 0, colourH = 0, cur = 0;
     bool prevValid = false;
-    ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3];
+    ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3], constants[3];
     bool mvReadbackFull[3] = {};
     uint64_t mvSums[6] = {}; // accumulated over the frames where the camera moves
     uint32_t mvFrames = 0;
@@ -167,7 +168,8 @@ void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOUR
     l->ResourceBarrier(1, &x);
 }
 
-ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants, bool uav = false)
+// constants: root constants (count), or a constant buffer bound at the root (cbv: no 64-value limit)
+ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uint32_t constants, bool uav = false, bool cbv = false)
 {
     std::vector<D3D12_ROOT_PARAMETER> ps(srvs + 1 + (uav ? 1 : 0));
     for (uint32_t i = 0; i < srvs; i++)
@@ -175,7 +177,10 @@ ComPtr<ID3D12RootSignature> InjRootSignature(ID3D12Device* d, uint32_t srvs, uin
     if (uav)
         ps[srvs].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, ps[srvs].Descriptor.ShaderRegister = 1, ps[srvs].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; // (u0: the render target)
     D3D12_ROOT_PARAMETER& c = ps.back();
-    c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, c.Constants.Num32BitValues = constants, c.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    if (cbv)
+        c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, c.Descriptor.ShaderRegister = 0, c.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    else
+        c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, c.Constants.Num32BitValues = constants, c.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rd = { UINT(ps.size()), ps.data(), 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
     ComPtr<ID3DBlob> blob, error;
     ComPtr<ID3D12RootSignature> rs;
@@ -196,7 +201,14 @@ bool InjCreate(ID3D12CommandQueue* queue)
         return false;
     ID3D12Device* d = g_inj.device.Get();
     g_inj.rs = InjRootSignature(d, 0, 4);
-    g_inj.rsComposite = InjRootSignature(d, 10, 42, true); // (10 x 2 + 2 + 42 = 64, the most a root signature holds)
+    g_inj.rsComposite = InjRootSignature(d, 10, 0, true, true);
+    // the composite's constants: one upload buffer per allocator (written when its list is recorded, read by the GPU until its fence passes)
+    for (auto& cb : g_inj.constants)
+    {
+        cb = MakeBuffer(d, 512, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!cb)
+            return false;
+    }
     // motion vector check: sums on the GPU (UAV), zeros to restart them, read back three injections later
     {
         D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
@@ -483,7 +495,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     uint32_t depthPitch, frameIndex;
                     float nearM, p00, p11, jx, jy, aoRadius, aoStrength, aoFadeStart, aoFadeEnd;
                     uint32_t matPitch, gnPitch;
-                    float right[3], up[3], fwd[3], roughMax, ssrStrength;
+                    float right[3], up[3], fwd[3], roughMax, ssrStrength, wet, worldUp[3];
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u),
@@ -492,13 +504,19 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
                          cam.b * unit, cam.p00, cam.p11, -cam.jx, -cam.jy, g_injAoRadius, g_injAo, g_injAoFade[0], g_injAoFade[1],
                          in.matPitch, in.gnPitch, { cam.right[0], cam.right[1], cam.right[2] }, { cam.up[0], cam.up[1], cam.up[2] },
-                         { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, g_injSsr };
-                static_assert(sizeof(cc) == 42 * 4, "root constants");
+                         { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, g_injSsr, g_injWet,
+                         // (Unreal's world: z up; in camera space, its components along the camera's axes)
+                         { cam.right[2], cam.up[2], -cam.back[2] } };
+                void* cbData = nullptr;
+                if (FAILED(g_inj.constants[k]->Map(0, nullptr, &cbData)) || !cbData)
+                    return nullptr;
+                std::memcpy(cbData, &cc, sizeof(cc));
+                g_inj.constants[k]->Unmap(0, nullptr);
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                 l->CopyBufferRegion(g_inj.mvCheck.Get(), 0, g_inj.mvZeros.Get(), 0, 256);
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 l->SetGraphicsRootUnorderedAccessView(10, g_inj.mvCheck->GetGPUVirtualAddress());
-                l->SetGraphicsRoot32BitConstants(11, 42, &cc, 0);
+                l->SetGraphicsRootConstantBufferView(11, g_inj.constants[k]->GetGPUVirtualAddress());
                 l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 l->RSSetViewports(1, &vp), l->RSSetScissorRects(1, &sc);
                 l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -599,7 +617,7 @@ void InjReadIni(bool first)
     seen = a.ftLastWriteTime;
     uint32_t flags = 0;
     // (inject_refl: URTI's own ray traced reflections, 0 by default: its rays see the characters only in Unreal Engine 5)
-    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 15.0f, 60.0f }, ssr = 1.0f, roughMax = 0.5f;
+    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 15.0f, 60.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -616,6 +634,8 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_wet=", 0) == 0)
+            wet = float(std::atof(line.c_str() + 11));
         if (line.rfind("inject_ssr=", 0) == 0)
             ssr = float(std::atof(line.c_str() + 11));
         if (line.rfind("inject_rough_max=", 0) == 0)
@@ -632,7 +652,7 @@ void InjReadIni(bool first)
             off = std::atoi(line.c_str() + 11) != 0;
     }
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
-    g_injSsr = std::clamp(ssr, 0.0f, 2.0f), g_injRoughMax = std::clamp(roughMax, 0.05f, 1.0f);
+    g_injSsr = std::clamp(ssr, 0.0f, 2.0f), g_injRoughMax = std::clamp(roughMax, 0.05f, 1.0f), g_injWet = std::clamp(wet, 0.0f, 1.0f);
     g_injAo = std::clamp(ao, 0.0f, 2.0f), g_injAoRadius = std::clamp(aoRadius, 0.1f, 5.0f), g_injAoFade[0] = std::max(fade[0], 0.0f), g_injAoFade[1] = std::max(fade[1], fade[0] + 1.0f);
     if (mvGiven || g_injMvFromIni)
         g_injMvScale[0] = mv[0], g_injMvScale[1] = mv[1];

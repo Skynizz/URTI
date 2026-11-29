@@ -38,7 +38,9 @@ cbuffer Constants : register(b0)
     uint maskPitch;
     uint albedoPitch;
     uint flags;       // 1 previous colour valid, 2 reflections, 4 bounce, 8 surface cache colours, 16 debug: URTI's layers only,
-                      // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth
+                      // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth;
+                      // views (inject_flags): 256 Unreal's material (red roughness, green metallic, blue shading model / 15), 512 normals in camera
+                      // space, 1024 reflections found (green: how sure, red: smooth enough)
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -58,11 +60,17 @@ cbuffer Constants : register(b0)
     float aoFadeEnd;
     uint matPitch;
     uint gnPitch;
-    float camRight[3]; // the camera's axes in the world (Unreal's View uniform buffer): world normals -> camera space
-    float camUp[3];
-    float camFwd[3];
+    // the camera's axes in the world (Unreal's View uniform buffer): world normals -> camera space. Single numbers: an array in a
+    // constant buffer puts each element on its own 16 bytes, the add-on writes them packed (the axes were read shifted)
+    float camRightX, camRightY, camRightZ;
+    float camUpX, camUpY, camUpZ;
+    float camFwdX, camFwdY, camFwdZ;
     float roughMax;    // reflections only on surfaces smoother than this
     float ssrStrength;
+    float wet;         // 0 dry, 1 soaked: surfaces facing up made smoother (rain), the world's up axis in camera space below
+    float worldUpX;
+    float worldUpY;
+    float worldUpZ;
 };
 
 float3 ViewPos(int2 t);
@@ -72,7 +80,7 @@ float3 ViewNormal(int2 t)
 {
     const uint v = gnormal.Load(t.y * gnPitch + t.x * 4);
     const float3 n = normalize(float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0);
-    return float3(dot(n, float3(camRight[0], camRight[1], camRight[2])), dot(n, float3(camUp[0], camUp[1], camUp[2])), dot(n, float3(camFwd[0], camFwd[1], camFwd[2])));
+    return float3(dot(n, float3(camRightX, camRightY, camRightZ)), dot(n, float3(camUpX, camUpY, camUpZ)), dot(n, float3(camFwdX, camFwdY, camFwdZ)));
 }
 
 float2 ScreenOf(float3 v) // pixel position of a camera-space point
@@ -289,18 +297,29 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (flags & 128)
     {
         const uint mv8 = material.Load(p.y * matPitch + p.x * 4);
-        const float rough = float(mv8 & 255) / 255.0, specular = float((mv8 >> 8) & 255) / 255.0, metal = float((mv8 >> 16) & 255) / 255.0;
+        float rough = float(mv8 & 255) / 255.0;
+        const float specular = float((mv8 >> 8) & 255) / 255.0, metal = float((mv8 >> 16) & 255) / 255.0;
         const uint model = (mv8 >> 24) & 15;
         const float3 P = ViewPos(p);
+        const float3 N = ViewNormal(p);
+        // rain: what faces the sky gets a film of water (smoother; the steeper, the less)
+        const float facingUp = saturate((dot(N, float3(worldUpX, worldUpY, worldUpZ)) - 0.6) / 0.35);
+        rough = lerp(rough, min(rough, 0.08), wet * facingUp);
+        if (flags & 256)
+            return float4(rough, metal, model / 15.0, 1);
+        if (flags & 512)
+            return float4(N * 0.5 + 0.5, 1);
         if (model != 0 && rough < roughMax && P.z < 200.0)
         {
-            const float3 N = ViewNormal(p);
             const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
             const float4 hit = TraceReflection(p, P, N, rough, noise);
+            if (flags & 1024)
+                return float4(1, hit.w, 0, 1);
             if (hit.w > 0)
             {
                 const float3 reflected = SampleColour(cur, hit.xy);
-                const float f0 = lerp(0.08 * specular, 0.9, metal);
+                // (wet: water's own reflectance, 0.02, over the surface's)
+                const float f0 = lerp(lerp(0.08 * specular, 0.9, metal), 0.02, wet * facingUp * (1.0 - metal));
                 const float cosV = saturate(dot(-normalize(P), N));
                 const float fresnel = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
                 const float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
