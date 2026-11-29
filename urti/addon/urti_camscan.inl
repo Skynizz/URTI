@@ -379,8 +379,7 @@ std::atomic<uint32_t> g_ueLearnBudget{ 0 };
 std::atomic<uint64_t> g_ueReads{ 0 }, g_ueAccepted{ 0 }, g_ueNoJitter{ 0 };
 std::atomic<uint32_t> g_uePresent{ 0 }, g_ueLogLeft{ 0 }; // views logged one by one over two presents, now and then (which views are jittered)
 std::mutex g_ueVaMutex;
-uint64_t g_ueVaSeen[8] = {}; // buffers of this present that are not the view (read once)
-uint32_t g_ueVaNext = 0;
+std::unordered_set<uint64_t> g_ueNotView; // buffers of this present that are not a view (read once)
 // views of this present: several are bound (the main one by hundreds of passes, others once or twice: previous frame, secondary views with
 // another jitter); the most bound is the frame's camera, published once at the present (alternating between them made URTI's camera
 // jump four times per frame: shadows shaking, a grid on the screen, 2026-11-29)
@@ -509,9 +508,8 @@ void OnUeCamPush(command_list*, shader_stage, pipeline_layout, uint32_t, const d
             it->second.binds++;
             return;
         }
-        for (const uint64_t seen : g_ueVaSeen)
-            if (seen == va)
-                return;
+        if (g_ueNotView.count(va))
+            return;
     }
     if (!g_ueProj.load(std::memory_order_acquire))
     {
@@ -526,7 +524,10 @@ void OnUeCamPush(command_list*, shader_stage, pipeline_layout, uint32_t, const d
     const bool view = cpu && UeRead(cpu, f);
     std::lock_guard<std::mutex> lock(g_ueVaMutex);
     if (!view)
-        g_ueVaSeen[g_ueVaNext++ % 8] = va;
+    {
+        if (g_ueNotView.size() < 65536)
+            g_ueNotView.insert(va);
+    }
     else if (g_ueViews.size() < 64)
     {
         UeView& v = g_ueViews[va];
@@ -540,7 +541,7 @@ void UeCamPresent()
     g_ueLearnBudget.store(64, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_ueVaMutex);
-        std::memset(g_ueVaSeen, 0, sizeof(g_ueVaSeen));
+        g_ueNotView.clear();
         const UeView* best = nullptr;
         for (const auto& [va, v] : g_ueViews)
             if (!best || v.binds > best->binds)

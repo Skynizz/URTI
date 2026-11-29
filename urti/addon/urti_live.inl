@@ -4784,10 +4784,12 @@ void LiveComposite(effect_runtime* runtime)
         live.statMaskOld++;
         return;
     }
-    if (live.overlayOpen)
+    // ReShade menu open: it must stay readable (the pass would cover it). Not with inject=1: the presented image is not written, the
+    // layers are applied inside the game's frame, and stopping here left the game without them as long as the menu was open
+    if (live.overlayOpen && g_injMode != 2)
     {
         live.statSkipOverlay++;
-        return; // ReShade menu open: it must stay readable (the pass would cover it)
+        return;
     }
     if (live.fgMode == 1 && live.imageGenerated)
         return; // generated frame left as it is (menu setting)
