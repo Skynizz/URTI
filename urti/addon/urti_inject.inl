@@ -25,6 +25,7 @@ uint32_t g_injMode = 0; // 0 off, 1 test, 2 composite
 float g_injMvScale[2] = { 1.0f, 1.0f };
 uint32_t g_injFlags = 0; // inject_flags=: 8 surface cache colours in reflections, 16 URTI's layers only (red mask, green reflection weight, blue bounce)
 float g_injOcclusion = 1.0f, g_injRefl = 1.0f; // inject_occlusion=, inject_refl=: multipliers of the shadow / occlusion and of the reflections
+float g_injDarkMax = 0.5f;                      // inject_dark_max=: the most light the shadow / occlusion may remove
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
 // These five are read again while the game runs (urti.ini checked every 60 presents): tuned on a still image, without restarting
 std::mutex g_injMutex;
@@ -67,6 +68,7 @@ struct InjGpu
     ComPtr<ID3D12Resource> colour[2], motion;
     D3D12_RESOURCE_STATES colourState[2] = { D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST }, motionState = D3D12_RESOURCE_STATE_COPY_DEST;
     uint64_t colourBytes = 0, motionBytes = 0;
+    uint32_t motionPitch = 0, motionW = 0, motionH = 0, motionPresent = 0; // last copy of the motion vectors
     uint32_t colourW = 0, colourH = 0, cur = 0;
     bool prevValid = false;
     ComPtr<ID3D12Resource> mvCheck, mvZeros, mvReadback[3];
@@ -369,6 +371,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 InjTransition(l, motion, D3D12_RESOURCE_STATE_COPY_SOURCE, mark.motionState);
                 InjTransition(l, g_inj.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
                 g_inj.motionState = read;
+                g_inj.motionPitch = mfp.Footprint.RowPitch, g_inj.motionW = mfp.Footprint.Width, g_inj.motionH = mfp.Footprint.Height, g_inj.motionPresent = g_injPresent.load();
             }
             // 2. URTI's composite over the colour
             if (inputs)
@@ -388,11 +391,11 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 struct
                 {
                     uint32_t width, height, curPitch, colourFormat, mvPitch, mvWidth, mvHeight, maskWidth, maskHeight, maskPitch, albedoPitch, flags;
-                    float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, pad[3];
+                    float occlusion, reflStrength, bounceStrength, mvScaleX, mvScaleY, darkMax, pad[2];
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, in.maskWidth, in.maskHeight, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & 24u), in.occlusion * g_injOcclusion, in.reflStrength * g_injRefl, in.bounceStrength,
-                         g_injMvScale[0], g_injMvScale[1], { 0, 0, 0 } };
+                         g_injMvScale[0], g_injMvScale[1], g_injDarkMax, { 0, 0 } };
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                 l->CopyBufferRegion(g_inj.mvCheck.Get(), 0, g_inj.mvZeros.Get(), 0, 256);
                 InjTransition(l, g_inj.mvCheck.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -415,6 +418,19 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         return nullptr;
     g_inj.next++;
     return l;
+}
+
+// the game's motion vectors of this frame (those it gives its upscaler: exact, moving characters included), for URTI's computation:
+// buffer in the shader resource state, rows of *pitch bytes, *rows rows (false: none recent, or another size)
+bool InjMotion(uint32_t width, uint32_t height, ComPtr<ID3D12Resource>& res, uint32_t& pitch, uint32_t& rows)
+{
+    if (g_injMode != 2)
+        return false;
+    std::lock_guard<std::mutex> lock(g_injGpuMutex);
+    if (!g_inj.motion || g_inj.motionW != width || g_inj.motionH > height || g_inj.motionH + 8 < height || g_injPresent.load() > g_inj.motionPresent + 2)
+        return false;
+    res = g_inj.motion, pitch = g_inj.motionPitch, rows = g_inj.motionH;
+    return true;
 }
 
 using PFN_InjExecute = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -479,7 +495,7 @@ void InjReadIni(bool first)
         return;
     seen = a.ftLastWriteTime;
     uint32_t flags = 0;
-    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 1.0f;
+    float mv[2] = { 1.0f, 1.0f }, occ = 1.0f, refl = 1.0f, dark = 0.5f;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -496,10 +512,12 @@ void InjReadIni(bool first)
             occ = float(std::atof(line.c_str() + 17));
         if (line.rfind("inject_refl=", 0) == 0)
             refl = float(std::atof(line.c_str() + 12));
+        if (line.rfind("inject_dark_max=", 0) == 0)
+            dark = float(std::atof(line.c_str() + 16));
         if (line.rfind("inject_off=", 0) == 0)
             off = std::atoi(line.c_str() + 11) != 0;
     }
-    g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off;
+    g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
     if (mvGiven || g_injMvFromIni)
         g_injMvScale[0] = mv[0], g_injMvScale[1] = mv[1];
     g_injMvFromIni = mvGiven;

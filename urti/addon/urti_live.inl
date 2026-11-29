@@ -3989,8 +3989,33 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
         Transition(list.Get(), depthCopy, D3D12_RESOURCE_STATE_COPY_SOURCE, depthState);
     }
     Transition(list.Get(), live.depthBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv);
+    // 3c. inject=1: the motion vectors the game gives its upscaler, copied in its frame just before (exact, moving characters included:
+    // those built from the camera alone left the occlusion of walking characters behind them, trails)
+    ComPtr<ID3D12Resource> injMv;
+    uint32_t injMvPitch = 0, injMvRows = 0;
+    if (InjMotion(live.width, live.height, injMv, injMvPitch, injMvRows))
+    {
+        const uint64_t bytes = uint64_t(injMvPitch) * live.height;
+        if (!live.mvBuf || live.mvBytes < bytes)
+        {
+            Retire(live.mvBuf);
+            live.mvBuf = UavBuffer(g.device, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            live.mvBytes = live.mvBuf ? bytes : 0;
+            Log("URTI live: motion vectors of the game's upscaler used (%ux%u)", live.width, injMvRows);
+        }
+        if (live.mvBuf)
+        {
+            const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            Transition(list.Get(), injMv.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(live.mvBuf.Get(), 0, injMv.Get(), 0, uint64_t(injMvPitch) * injMvRows);
+            Transition(list.Get(), injMv.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+            // pixels toward the previous frame: convention 2 (divided by the size into a shift of uv)
+            live.mvPitch = injMvPitch, live.mvWidth = live.width, live.mvHeight = live.height, live.mvFrame = live.frame, live.mvConvention = 2;
+            live.mvSynthetic = false;
+        }
+    }
     // 3c. motion vectors built from the measured camera motion (the game's are unreadable)
-    if (live.mvSynthetic && live.mvsynthPso && live.motionBuf)
+    else if (live.mvSynthetic && live.mvsynthPso && live.motionBuf)
     {
         const uint32_t pitch = (live.width * 4 + 255) & ~255u;
         const uint64_t bytes = uint64_t(pitch) * live.height;

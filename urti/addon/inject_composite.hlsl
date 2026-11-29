@@ -36,7 +36,7 @@ cbuffer Constants : register(b0)
     float bounceStrength;
     float mvScaleX;   // motion vector -> previous position in pixels: previous = pixel + mv * scale
     float mvScaleY;
-    float pad0;
+    float darkMax;    // the most light the mask may remove (0.5: half): less light in the shadow, never a black hole
     float pad1;
     float pad2;
 };
@@ -105,17 +105,21 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float2 m = q - 0.5;
     const int2 b = int2(floor(m));
     const float2 f = m - b;
-    const float lit = lerp(lerp(MaskAt(b), MaskAt(b + int2(1, 0)), f.x), lerp(MaskAt(b + int2(0, 1)), MaskAt(b + int2(1, 1)), f.x), f.y);
+    float lit = lerp(lerp(MaskAt(b), MaskAt(b + int2(1, 0)), f.x), lerp(MaskAt(b + int2(0, 1)), MaskAt(b + int2(1, 1)), f.x), f.y);
+    lit = isfinite(lit) ? saturate(lit) : 1.0; // (a value that is not a number, given to the upscaler, spreads into black squares)
+    const float3 game = c;
     const int2 t = clamp(int2(q), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
     float3 layers = 0;
     // shadow and occlusion: the light this point does not receive
-    c *= 1.0 - occlusion * saturate(1.0 - lit);
+    // (the same factor on the three channels: the scene's colours kept, only less light)
+    c *= 1.0 - min(occlusion * (1.0 - lit), darkMax);
     layers.r = lit;
     // light bounce: received according to the surface's own colour
     if (flags & 4)
     {
         const uint plane = maskPitch * maskHeight, a = t.y * maskPitch + t.x * 4;
-        const float3 g = float3(asfloat(bounce.Load(a)), asfloat(bounce.Load(plane + a)), asfloat(bounce.Load(2 * plane + a)));
+        float3 g = float3(asfloat(bounce.Load(a)), asfloat(bounce.Load(plane + a)), asfloat(bounce.Load(2 * plane + a)));
+        g = all(isfinite(g)) ? g : 0.0;
         const uint ra = albedo.Load(t.y * albedoPitch + t.x * 4);
         const float3 alb = SrgbToLinear(float3(ra & 255, (ra >> 8) & 255, (ra >> 16) & 255) / 255.0);
         c += alb * max(g, 0.0) * bounceStrength;
@@ -133,12 +137,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 reflected = float3(-rf.x - 1.0, rf.y, rf.w), have = (flags & 8) != 0;
             else if (flags & 1)
                 reflected = SampleColour(prev, rf.xy * float2(width, height)), have = true;
-            if (have)
-                c = lerp(c, reflected, saturate(rf.z * reflStrength));
+            if (have && all(isfinite(reflected)) && isfinite(rf.z))
+                c = lerp(c, max(reflected, 0.0), saturate(rf.z * reflStrength));
             layers.g = rf.z;
         }
     }
     if (flags & 16)
         return float4(layers, 1);
-    return float4(c, 1);
+    return float4(all(isfinite(c)) ? max(c, 0.0) : game, 1);
 }
