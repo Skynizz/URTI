@@ -35,6 +35,9 @@ RWByteAddressBuffer histOut : register(u2);
 // what is behind the camera once it has been seen. Reflections the screen misses (a window seen from the front reflects what is behind
 // the camera, a puddle the sky above the screen) take their colour there: the reflection probe engines place by hand, made as one plays
 RWByteAddressBuffer envMap : register(u3);
+// this frame's GBufferC (Unreal: base colour, sRGB, 8 bits a channel; flag 131072: blue first in memory), copied after the G-buffer
+// (flag 65536: valid): the light bounce (flag 65536, giStrength) and the occlusion's bounces between bright surfaces (aoBounce)
+ByteAddressBuffer gbAlbedo : register(t12);
 
 cbuffer Constants : register(b0)
 {
@@ -53,7 +56,9 @@ cbuffer Constants : register(b0)
                       // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth;
                       // views (inject_flags): 256 Unreal's material (red roughness, green metallic, blue shading model / 15), 512 normals in camera
                       // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
-                      // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe
+                      // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe;
+                      // view 32768: the probe from the camera; 65536 surfaces' own colour valid, 131072 in blue-green-red order; view 262144: the
+                      // light bounce alone
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -89,6 +94,10 @@ cbuffer Constants : register(b0)
     float camZ;
     float envMinDist;  // metres: pixels further than this fill the environment probe
     float envStrength; // reflections taken from the probe (0: none)
+    uint albPitch;     // gbAlbedo's rows (bytes)
+    float giStrength;  // light bounce (0: none)
+    float giRadius;    // metres a bounce ray goes (more far away)
+    float aoBounce;    // 0 to 1: the occlusion lets bright surfaces keep the light they bounce among themselves (coloured, not grey)
 };
 
 static const uint kEnvW = 256, kEnvH = 128;
@@ -335,6 +344,56 @@ float MaskAt(int2 t)
 
 float3 SrgbToLinear(float3 c) { return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4)); }
 
+float3 AlbedoAt(int2 p) // the surface's own colour (linear)
+{
+    const uint v = gbAlbedo.Load(p.y * albPitch + p.x * 4);
+    float3 s = float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;
+    if (flags & 131072)
+        s = s.bgr;
+    return SrgbToLinear(s);
+}
+
+// light bounce gathered in this frame's depth (the one-bounce global illumination engines trace on screen): two directions of the cosine
+// lobe around the normal, turned every frame, marched up to giRadius metres; a surface met gives its light (this frame's colour, its own
+// light and the game's), as much as it faces the point. Mean over the directions; a direction meeting nothing gives nothing (the sky
+// and the far are already in the game's own ambient light)
+float3 GatherBounce(float3 P, float3 N, float noise)
+{
+    const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 tx = normalize(cross(up, N)), ty = cross(N, tx);
+    const float3 o = P + N * (0.03 + 0.002 * P.z);
+    const float radius = giRadius * (1.0 + P.z * 0.02);
+    float3 sum = 0;
+    [loop] for (uint k = 0; k < 2; k++)
+    {
+        const float u1 = frac(noise * 1.618034 + k * 0.5), u2 = frac(noise * 2.718282 + k * 0.381966 + 0.13);
+        const float r = sqrt(u1), ph = 6.2831853 * u2;
+        const float3 d = normalize(tx * (r * cos(ph)) + ty * (r * sin(ph)) + N * sqrt(max(1.0 - u1, 0.0)));
+        float tPrev = 0;
+        [loop] for (uint s = 1; s <= 10; s++)
+        {
+            const float t = radius * pow((s - 0.5 + 0.5 * noise) / 10.0, 1.6);
+            const float3 q = o + d * t;
+            if (q.z <= 0.05)
+                break;
+            const float2 sc = ScreenOf(q);
+            if (any(sc < 0.0) || any(sc >= float2(width, height)))
+                break;
+            const float sceneZ = ViewPos(int2(sc)).z;
+            if (q.z > sceneZ + 0.02 && q.z - sceneZ < 0.2 + 0.03 * q.z + (t - tPrev))
+            {
+                const float facing = saturate(dot(ViewNormal(int2(sc)), -d) * 2.0 + 0.1);
+                const float3 L = Unpack(cur, int2(sc));
+                if (all(isfinite(L)))
+                    sum += min(max(L, 0.0), 1000.0) * facing;
+                break;
+            }
+            tPrev = t;
+        }
+    }
+    return sum * 0.5;
+}
+
 void vs(uint id : SV_VertexID, out float4 position : SV_Position)
 {
     const float2 uv = float2((id << 1) & 2, id & 2);
@@ -418,13 +477,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float viewZ = ViewPos(p).z;
     bool histOk = false;
     float hDark = 0, hW = 0;
-    float3 hCW = 0;
+    float3 hCW = 0, hGI = 0;
     if (flags & 8192)
     {
         const int2 hp = int2(floor(float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)));
         if (all(hp >= 0) && all(hp < int2(width, height)))
         {
-            const uint4 h = histPrev.Load4((hp.y * width + hp.x) * 16);
+            const uint4 h = histPrev.Load4((hp.y * width + hp.x) * 32);
+            const uint2 h2 = histPrev.Load2((hp.y * width + hp.x) * 32 + 16);
+            hGI = float3(f16tof32(h2.x), f16tof32(h2.x >> 16), f16tof32(h2.y));
+            if (!all(isfinite(hGI)))
+                hGI = 0;
             const float hz = asfloat(h.y);
             histOk = abs(hz - viewZ) < 0.05 * viewZ + 0.1 && isfinite(asfloat(h.x));
             hDark = asfloat(h.x);
@@ -460,7 +523,19 @@ float4 ps(float4 position : SV_Position) : SV_Target
     // shadow and occlusion: the light this point does not receive (both sources: the stronger counts)
     // (the same factor on the three channels: the scene's colours kept, only less light)
     dark = max(dark, occlusion * (1.0 - lit));
-    c *= 1.0 - min(dark, darkMax);
+    {
+        // (with the surfaces' own colour: what a bright surface loses comes partly back from its bright surroundings, in its colour;
+        // the occlusion's polynomial fit of those bounces, Jimenez et al. 2016)
+        const float vis = 1.0 - min(dark, darkMax);
+        float3 visC = vis;
+        if ((flags & 65536) && aoBounce > 0)
+        {
+            const float3 a = AlbedoAt(p);
+            const float3 A = 2.0404 * a - 0.3324, B = -4.7951 * a + 0.6417, C = 2.7552 * a + 0.6903;
+            visC = lerp(vis, max(vis, ((vis * A + B) * vis + C) * vis), aoBounce);
+        }
+        c *= visC;
+    }
     layers.r = 1.0 - dark;
     // light bounce: received according to the surface's own colour
     if (inside && (flags & 4))
@@ -513,6 +588,20 @@ float4 ps(float4 position : SV_Position) : SV_Target
             return float4(rough, metal, model / 15.0, 1);
         if (flags & 512)
             return float4(N * 0.5 + 0.5, 1);
+        // light bounce
+        float3 gi = 0;
+        if ((flags & 65536) && giStrength > 0 && model != 0 && P.z < 80.0)
+        {
+            const float gnoise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(3.31, 5.17), float2(0.06711056, 0.00583715))));
+            gi = GatherBounce(P, N, gnoise);
+            if (histOk)
+                gi = lerp(hGI, gi, 0.1);
+            const float3 bounceLight = AlbedoAt(p) * (1.0 - metal) * gi * giStrength * saturate((80.0 - P.z) / 30.0);
+            if (flags & 262144)
+                return float4(bounceLight, 1);
+            if (all(isfinite(bounceLight)))
+                c += bounceLight;
+        }
         float3 cwRaw = 0; // reflected light x weight, this frame
         float wRaw = 0;
         if (model != 0 && rough < roughMax && P.z < 200.0)
@@ -571,10 +660,14 @@ float4 ps(float4 position : SV_Position) : SV_Target
         if (wSum > 1e-4)
             c = lerp(c, cw / wSum, saturate(wSum));
         layers.g = max(layers.g, wSum);
-        histOut.Store4((p.y * width + p.x) * 16, uint4(asuint(darkAo), asuint(viewZ), f32tof16(cw.r) | (f32tof16(cw.g) << 16), f32tof16(cw.b) | (f32tof16(wSum) << 16)));
+        histOut.Store4((p.y * width + p.x) * 32, uint4(asuint(darkAo), asuint(viewZ), f32tof16(cw.r) | (f32tof16(cw.g) << 16), f32tof16(cw.b) | (f32tof16(wSum) << 16)));
+        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(f32tof16(gi.r) | (f32tof16(gi.g) << 16), f32tof16(gi.b)));
     }
     else
-        histOut.Store4((p.y * width + p.x) * 16, uint4(asuint(darkAo), asuint(viewZ), 0, 0));
+    {
+        histOut.Store4((p.y * width + p.x) * 32, uint4(asuint(darkAo), asuint(viewZ), 0, 0));
+        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(0, 0));
+    }
     // reflection: the reflected point's colour in the previous frame's image (its own light, no user interface)
     if (inside && (flags & 2))
     {

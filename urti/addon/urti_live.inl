@@ -4804,6 +4804,10 @@ void LiveInjectPublishLight()
     in.material = mat ? live.materialBuf : nullptr, in.matPitch = live.materialPitch, in.matWidth = live.materialWidth, in.matHeight = live.materialHeight;
     in.gnormal = gn ? live.gnBuf : nullptr, in.gnPitch = live.gnPitch, in.gnWidth = live.gnWidth, in.gnHeight = live.gnHeight;
     in.menuRefl = live.menuRefl;
+    // the surfaces' own colour (Unreal: GBufferC, B8G8R8A8: blue first in memory)
+    const bool alb = !live.frameSync && live.albedoBuf && live.albedoFrame != ~0ull && live.frame <= live.albedoFrame + 2;
+    in.gbAlbedo = alb ? live.albedoBuf : nullptr, in.gbAlbPitch = live.albedoPitch, in.gbAlbWidth = live.albedoWidth, in.gbAlbHeight = live.albedoHeight;
+    in.gbAlbBgra = live.albedoFormat == DXGI_FORMAT_B8G8R8A8_UNORM || live.albedoFormat == DXGI_FORMAT_B8G8R8A8_TYPELESS || live.albedoFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 }
 
 void LiveComposite(effect_runtime* runtime)
