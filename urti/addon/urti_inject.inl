@@ -92,7 +92,7 @@ struct InjSeen
     D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
 };
 std::unordered_map<uint64_t, InjSeen> g_injSeen;
-std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 };
+std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 };
 std::atomic<uint32_t> g_injScreenW{ 0 }, g_injScreenH{ 0 }, g_injPresent{ 0 };
 uint32_t g_injDonePresent = ~0u;
 std::atomic<uint64_t> g_injMarked{ 0 }, g_injDone{ 0 }, g_injBusy{ 0 }, g_injRefused{ 0 }, g_injComposited{ 0 }, g_injNoInput{ 0 };
@@ -476,6 +476,16 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         std::lock_guard<std::mutex> lock(g_injInMutex);
         in = g_injIn;
     }
+    // a pass whose image is not the G-buffer's size: another of the game's passes with the same barrier shape, not its upscaler's input
+    // (Stellar Blade: one present in four; composited there, the effects vanished for that frame and URTI's history started again)
+    if (composite && in.matWidth && (uint32_t(rd.Width) != in.matWidth || rd.Height > in.matHeight))
+    {
+        if (g_injOtherPass.fetch_add(1) < 4)
+            Log("URTI inject: a pass of %llux%u (format %d) left alone: the G-buffer is %ux%u", (unsigned long long)rd.Width, rd.Height, int(rd.Format), in.matWidth, in.matHeight);
+        return nullptr;
+    }
+    if (composite && in.material && g_injPresent.load() > in.present + 8)
+        g_injGbufOld++;
     const bool fresh = in.present > g_injLastPresent;
     const bool inputs = composite && !g_injOff && in.present && fresh && g_injPresent.load() <= in.present + 8 && in.mask && mark.motion;
     if (composite && !inputs)
@@ -1019,10 +1029,11 @@ void InjPresent(swapchain* swap)
     if (p % 600 == 0)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
-            "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu",
+            "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
-            (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load());
+            (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load(),
+            (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
