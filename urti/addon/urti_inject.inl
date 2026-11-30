@@ -203,6 +203,20 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     }
     if (!output || !mark.colour)
         return;
+    // (a game whose upscaler input lacks what is looked for: its barrier list written out, a few times, to learn its formats)
+    static std::atomic<uint32_t> described{ 0 };
+    if ((!mark.motion || !mark.depth) && described.fetch_add(1) < 4)
+    {
+        Log("URTI inject: upscaler input without %s%s; its barrier list (screen %ux%u):", mark.motion ? "" : "motion vectors ", mark.depth ? "" : "depth", sw, sh);
+        for (uint32_t i = 0; i < count; i++)
+        {
+            if (!res[i].handle)
+                continue;
+            const resource_desc d = dev->get_resource_desc(res[i]);
+            Log("URTI inject:   %u: type %d, %ux%u, format %d, usage %#x -> %#x%s", i, int(d.type), d.texture.width, d.texture.height, int(d.texture.format),
+                uint32_t(before[i]), uint32_t(after[i]), res[i].handle == mark.colour ? " (the colour)" : "");
+        }
+    }
     mark.hasCam = UeCurrentView(mark.cam);
     std::lock_guard<std::mutex> lock(g_injMutex);
     g_injMarks[cmd->get_native()] = mark;
