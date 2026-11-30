@@ -84,6 +84,15 @@ struct InjMark
     bool hasCam = false;
 };
 std::unordered_map<uint64_t, InjMark> g_injMarks; // native list -> what its barriers announce
+// what a list's earlier barriers made readable (render-sized motion vectors, depth): some games hand them to their upscaler in another
+// barrier than the colour's (Stellar Blade, Unreal Engine 4)
+struct InjSeen
+{
+    uint64_t motion = 0, depth = 0;
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
+};
+std::unordered_map<uint64_t, InjSeen> g_injSeen;
+std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 };
 std::atomic<uint32_t> g_injScreenW{ 0 }, g_injScreenH{ 0 }, g_injPresent{ 0 };
 uint32_t g_injDonePresent = ~0u;
 std::atomic<uint64_t> g_injMarked{ 0 }, g_injDone{ 0 }, g_injBusy{ 0 }, g_injRefused{ 0 }, g_injComposited{ 0 }, g_injNoInput{ 0 };
@@ -141,6 +150,7 @@ struct InjGpu
     ComPtr<ID3D12RootSignature> rsWorld;
     ComPtr<ID3D12PipelineState> psoWorld;
     ComPtr<ID3D12Resource> world, worldConstants[kInjRing];
+    GameCamera prevCam; // the camera of the previous composite (the camera's own motion, when the game gives no motion vectors)
     ComPtr<ID3D12Resource> envZero; // zeros copied into it once (cells never written by any frame stay "never seen")
     ComPtr<ID3D12Resource> env; // the environment probe (inject_composite.hlsl): 256 x 128 cells of 8 bytes, always in the unordered access state
     bool worldFailed = false;
@@ -201,8 +211,29 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                   d.texture.format == format::d32_float))
             mark.depth = res[i].handle, mark.depthState = InjState(before[i]);
     }
+    // (remembered for this list's later barriers)
+    if (mark.motion || mark.depth)
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        InjSeen& seen = g_injSeen[cmd->get_native()];
+        if (mark.motion)
+            seen.motion = mark.motion, seen.motionState = mark.motionState;
+        if (mark.depth)
+            seen.depth = mark.depth, seen.depthState = mark.depthState;
+    }
     if (!output || !mark.colour)
         return;
+    if (!mark.motion || !mark.depth)
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        if (const auto it = g_injSeen.find(cmd->get_native()); it != g_injSeen.end())
+        {
+            if (!mark.motion && it->second.motion)
+                mark.motion = it->second.motion, mark.motionState = it->second.motionState, g_injFromEarlier++;
+            if (!mark.depth && it->second.depth)
+                mark.depth = it->second.depth, mark.depthState = it->second.depthState, g_injFromEarlier++;
+        }
+    }
     // (a game whose upscaler input lacks what is looked for: its barrier list written out, a few times, to learn its formats)
     static std::atomic<uint32_t> described{ 0 };
     if ((!mark.motion || !mark.depth) && described.fetch_add(1) < 4)
@@ -229,6 +260,7 @@ void InjReset(command_list* cmd)
         return;
     std::lock_guard<std::mutex> lock(g_injMutex);
     g_injMarks.erase(cmd->get_native());
+    g_injSeen.erase(cmd->get_native());
 }
 
 void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b, UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
@@ -503,7 +535,13 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             g_inj.colourBytes = g_inj.colour[0] && g_inj.colour[1] ? colourTotal : 0;
             g_inj.prevValid = false;
         }
-        const bool copies = g_inj.colourBytes >= colourTotal && motion && InjCopyTarget(g_inj.motion, g_inj.motionBytes, g_inj.motionState, motion, mfp);
+        // (no motion vectors from the game: the composite computes the camera's own motion from the depth)
+        const bool motionOk = motion && InjCopyTarget(g_inj.motion, g_inj.motionBytes, g_inj.motionState, motion, mfp);
+        const bool copies = g_inj.colourBytes >= colourTotal;
+        if (copies && !motionOk)
+            g_injOwnMotion++;
+        if (!motionOk)
+            mfp.Footprint.Width = mfp.Footprint.Height = 1, mfp.Footprint.RowPitch = 0; // (the shader reads no motion buffer then: a single texel)
         if (copies)
         {
             InjTransition(l, g_inj.colour[cur].Get(), g_inj.colourState[cur], D3D12_RESOURCE_STATE_COPY_DEST);
@@ -516,6 +554,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             InjTransition(l, g_inj.colour[cur].Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
             g_inj.colourState[cur] = read;
+            if (motionOk)
             {
                 InjTransition(l, g_inj.motion.Get(), g_inj.motionState, D3D12_RESOURCE_STATE_COPY_DEST);
                 InjTransition(l, motion, mark.motionState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -716,7 +755,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 l->SetGraphicsRootSignature(g_inj.rsComposite.Get());
                 l->SetGraphicsRootShaderResourceView(0, g_inj.colour[cur]->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(1, (prev ? g_inj.colour[cur ^ 1] : g_inj.colour[cur])->GetGPUVirtualAddress());
-                l->SetGraphicsRootShaderResourceView(2, g_inj.motion->GetGPUVirtualAddress());
+                l->SetGraphicsRootShaderResourceView(2, (motionOk ? g_inj.motion.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(3, (inputs ? in.mask.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(4, (refl ? in.refl.Get() : any)->GetGPUVirtualAddress());
                 l->SetGraphicsRootShaderResourceView(5, (bounce ? in.bounce.Get() : any)->GetGPUVirtualAddress());
@@ -737,10 +776,11 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     float right[3], up[3], fwd[3], roughMax, ssrStrength, wet, worldUp[3], camPos[3], envMinDist, envStrength;
                     uint32_t albPitch;
                     float giStrength, giRadius, aoBounce, giMean[3];
+                    float prevRight[3], prevUp[3], prevFwd[3], prevPos[3], prevP00, prevP11;
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u) | 262144u | 524288u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
-                             (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u) | (albOk ? 65536u : 0u) | (albOk && in.gbAlbBgra ? 131072u : 0u),
+                             (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u) | (albOk ? 65536u : 0u) | (albOk && in.gbAlbBgra ? 131072u : 0u) | (motionOk ? 0u : 1048576u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
@@ -748,7 +788,11 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                          in.matPitch, in.gnPitch, { cam.right[0], cam.right[1], cam.right[2] }, { cam.up[0], cam.up[1], cam.up[2] },
                          { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, InjSsr(), g_injWet,
                          // (Unreal's world: z up; in camera space, its components along the camera's axes)
-                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, InjEnv(), in.gbAlbPitch, InjGi(), g_injGiRadius, InjAoBounce(), { g_injGiMean[0], g_injGiMean[1], g_injGiMean[2] } };
+                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, InjEnv(), in.gbAlbPitch, InjGi(), g_injGiRadius, InjAoBounce(), { g_injGiMean[0], g_injGiMean[1], g_injGiMean[2] },
+                         { g_inj.prevCam.right[0], g_inj.prevCam.right[1], g_inj.prevCam.right[2] }, { g_inj.prevCam.up[0], g_inj.prevCam.up[1], g_inj.prevCam.up[2] },
+                         { -g_inj.prevCam.back[0], -g_inj.prevCam.back[1], -g_inj.prevCam.back[2] },
+                         { g_inj.prevCam.pos[0] * unit, g_inj.prevCam.pos[1] * unit, g_inj.prevCam.pos[2] * unit }, g_inj.prevCam.p00, g_inj.prevCam.p11 };
+                g_inj.prevCam = cam;
                 void* cbData = nullptr;
                 if (FAILED(g_inj.constants[k]->Map(0, nullptr, &cbData)) || !cbData)
                     return nullptr;
@@ -974,10 +1018,11 @@ void InjPresent(swapchain* swap)
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
     if (p % 600 == 0)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
-            "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu",
+            "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
+            "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
-            (unsigned long long)g_injGiUsed.load());
+            (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),

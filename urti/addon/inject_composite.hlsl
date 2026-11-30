@@ -58,7 +58,8 @@ cbuffer Constants : register(b0)
                       // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
                       // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe;
                       // view 32768: the probe from the camera; 65536 surfaces' own colour valid, 131072 in blue-green-red order; view 262144: the
-                      // light bounce alone; view 524288: the surfaces' own colour
+                      // light bounce alone; view 524288: the surfaces' own colour; 1048576 no motion vectors from the game: the camera's own
+                      // motion computed from the depth and the previous frame's camera (moving characters excepted)
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -101,6 +102,12 @@ cbuffer Constants : register(b0)
     float giMeanR;     // the frame's mean bounce (a few frames' average): the bounce is added around it, the image's mean light unchanged
     float giMeanG;
     float giMeanB;
+    // the previous frame's camera (the same form as this one's, without its jitter): motion computed when the game gives none
+    float prevRightX, prevRightY, prevRightZ;
+    float prevUpX, prevUpY, prevUpZ;
+    float prevFwdX, prevFwdY, prevFwdZ;
+    float prevCamX, prevCamY, prevCamZ;
+    float prevP00, prevP11;
 };
 
 static const uint kEnvW = 256, kEnvH = 128;
@@ -405,6 +412,19 @@ float3 GatherBounce(float3 P, float3 N, float noise, out uint hits)
     return sum * 0.5;
 }
 
+// where this pixel's point was on the previous frame's screen, minus where it is (pixels): the camera's motion alone
+float2 CameraMotion(int2 p)
+{
+    const float3 P = ViewPos(p);
+    const float3 w = ToWorld(P) + float3(camX - prevCamX, camY - prevCamY, camZ - prevCamZ);
+    const float3 v = float3(dot(w, float3(prevRightX, prevRightY, prevRightZ)), dot(w, float3(prevUpX, prevUpY, prevUpZ)), dot(w, float3(prevFwdX, prevFwdY, prevFwdZ)));
+    if (v.z <= 0.01 || prevP00 <= 0)
+        return 0;
+    const float2 ndc = float2(prevP00 * v.x / v.z, prevP11 * v.y / v.z);
+    const float2 here = float2(((p.x + 0.5) / width * 2.0 - 1.0 - jx), (1.0 - (p.y + 0.5) / height * 2.0 - jy));
+    return (ndc - here) * float2(0.5 * width, -0.5 * height);
+}
+
 void vs(uint id : SV_VertexID, out float4 position : SV_Position)
 {
     const float2 uv = float2((id << 1) & 2, id & 2);
@@ -435,8 +455,10 @@ float4 ps(float4 position : SV_Position) : SV_Target
     // where this pixel was in the previous frame (URTI's computation)
     const int2 mp = clamp(int2(float2(p) * float2(mvWidth, mvHeight) / float2(width, height)), int2(0, 0), int2(mvWidth - 1, mvHeight - 1));
     const uint mvv = motion.Load(mp.y * mvPitch + mp.x * 4);
-    const float2 mv = float2(f16tof32(mvv), f16tof32(mvv >> 16));
-    if ((flags & 1) && uint(p.x + p.y * 7) % 61 == 0)
+    const bool ownMotion = (flags & 1048576) != 0;
+    const float2 mv = ownMotion ? CameraMotion(p) : float2(f16tof32(mvv), f16tof32(mvv >> 16));
+    const float2 mvs = ownMotion ? float2(1, 1) : float2(mvScaleX, mvScaleY);
+    if ((flags & 1) && !ownMotion && uint(p.x + p.y * 7) % 61 == 0)
     {
         const float2 scales[5] = { float2(0, 0), float2(1, 1), float2(-1, -1), float2(0.5 * width, -0.5 * height), float2(-0.5 * width, 0.5 * height) };
         const float l = Luma(c);
@@ -494,7 +516,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     float3 hCW = 0, hGI = 0;
     if (flags & 8192)
     {
-        const int2 hp = int2(floor(float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)));
+        const int2 hp = int2(floor(float2(p) + 0.5 + mv * mvs));
         if (all(hp >= 0) && all(hp < int2(width, height)))
         {
             const uint4 h = histPrev.Load4((hp.y * width + hp.x) * 32);
@@ -522,7 +544,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     }
     const float darkAo = dark;
     // URTI's computation, brought from the previous frame
-    const float2 q = (float2(p) + 0.5 + mv * float2(mvScaleX, mvScaleY)) * float2(maskWidth, maskHeight) / float2(width, height);
+    const float2 q = (float2(p) + 0.5 + mv * mvs) * float2(maskWidth, maskHeight) / float2(width, height);
     const bool inside = (flags & 32) && all(q >= 0.0) && all(q < float2(maskWidth, maskHeight));
     const int2 t = clamp(int2(q), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
     float lit = 1.0;
