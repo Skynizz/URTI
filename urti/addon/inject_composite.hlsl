@@ -392,6 +392,13 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float4 w = TraceWorld(float3(camX, camY, camZ), ToWorld(dv), 0.5);
         return float4(w.w > 0 ? w.rgb : float3(0.02, 0.0, 0.04), 1);
     }
+    // view: the environment probe seen from the camera (purple: never seen)
+    if (flags & 32768)
+    {
+        const float2 ndc = float2((p.x + 0.5) / width * 2.0 - 1.0, 1.0 - (p.y + 0.5) / height * 2.0);
+        const float4 e = EnvSample(normalize(ToWorld(normalize(float3((ndc.x - jx) / p00, (ndc.y - jy) / p11, 1.0)))));
+        return float4(e.w > 0 ? e.rgb : float3(0.04, 0.0, 0.04), 1);
+    }
     // URTI's history at this point's place in the previous frame
     const float viewZ = ViewPos(p).z;
     bool histOk = false;
@@ -502,12 +509,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
                     reflected = w.rgb, hit.w = 0.5; // (coarse: a hint of what is there, not a mirror)
             }
             // still nothing: the environment probe in the reflected direction (less where the point is enclosed: indoors, under a roof)
-            if (hit.w <= 0 && (flags & 16384) && envStrength > 0)
+            // (smooth surfaces only: on rough ones a probe colour per ray made bright dots the upscaler kept; and never more than a few
+            // times the surface's own light: the sky seen from a dark alley gave fireflies)
+            if (hit.w <= 0 && (flags & 16384) && envStrength > 0 && rough < roughMax * 0.6)
             {
-                const float4 e = EnvSample(normalize(ToWorld(Rv)));
-                if (e.w > 0)
+                float4 e = EnvSample(normalize(ToWorld(Rv)));
+                const float le = Luma(e.rgb), cap = Luma(game) * 4.0 + 0.01;
+                if (le > cap)
+                    e.rgb *= cap / le;
+                if (e.w > 0 && all(isfinite(e.rgb)))
                 {
-                    reflected = e.rgb, hit.w = envStrength * saturate(1.0 - darkAo * 1.5);
+                    reflected = e.rgb, hit.w = envStrength * saturate(1.0 - darkAo * 1.5) * saturate(1.0 - rough / (roughMax * 0.6));
                     if (counted)
                         mvCheck.InterlockedAdd(52, 1);
                 }

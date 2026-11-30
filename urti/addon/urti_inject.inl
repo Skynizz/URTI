@@ -662,7 +662,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     float right[3], up[3], fwd[3], roughMax, ssrStrength, wet, worldUp[3], camPos[3], envMinDist, envStrength;
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
-                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u))) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u))) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
                              (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
