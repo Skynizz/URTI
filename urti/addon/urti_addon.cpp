@@ -1885,6 +1885,19 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd)
     it->second.draws = 0, it->second.window = ~0ull, it->second.drewBackBuffer = 0;
 }
 
+// light mode: the draws are no longer replayed, but the G-buffer is still chosen by counting them (the reflections need its copies)
+void LightGbufferDraw(uint64_t list)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g.lists.find(list);
+    if (it == g.lists.end())
+        return;
+    SlotFor(it->second.depth); // (registers the screen-sized depths: the G-buffer sets are recognised by them)
+    if (it->second.gbufferSet)
+        if (auto set = g_gbufferSets.find(it->second.gbufferSet); set != g_gbufferSets.end())
+            set->second.draws++;
+}
+
 bool OnDraw(command_list* cmd, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
 {
     NoteDraw(cmd->get_native());
@@ -1898,6 +1911,8 @@ bool OnDraw(command_list* cmd, uint32_t vertexCount, uint32_t instanceCount, uin
         CaptureDraw(Native(cmd), 0, { vertexCount, instanceCount, firstVertex, firstInstance, 0 }, [&](ID3D12GraphicsCommandList* list) {
             list->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
         });
+    else if (g_liveCapture && InjLightActive())
+        LightGbufferDraw(cmd->get_native());
     return false;
 }
 
@@ -1914,6 +1929,8 @@ bool OnDrawIndexed(command_list* cmd, uint32_t indexCount, uint32_t instanceCoun
         CaptureDraw(Native(cmd), 1, { indexCount, instanceCount, firstIndex, uint32_t(vertexOffset), firstInstance }, [&](ID3D12GraphicsCommandList* list) {
             list->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         });
+    else if (g_liveCapture && InjLightActive())
+        LightGbufferDraw(cmd->get_native());
     return false;
 }
 
@@ -1937,6 +1954,8 @@ void STDMETHODCALLTYPE HookExecuteIndirect(ID3D12GraphicsCommandList* self, ID3D
                 g_executeIndirect(list, signature, maxCount, args, argsOffset, countBuffer, countOffset);
             });
     }
+    else if (g_liveCapture && InjLightActive())
+        LightGbufferDraw(reinterpret_cast<uint64_t>(self));
     g_executeIndirect(self, signature, maxCount, args, argsOffset, countBuffer, countOffset);
 }
 
