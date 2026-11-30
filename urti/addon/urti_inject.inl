@@ -35,7 +35,9 @@ std::atomic<uint64_t> g_injGiUsed{ 0 };
 // each effect on or off (URTI's menu, urti.ini inject_ao_on= ...), its strength kept
 struct InjSwitches
 {
-    bool ao = true, aoBounce = true, gi = true, ssr = true, env = true;
+    // (the environment probe off by default: cells filled from a frame that was not the game's view kept wrong colours, metal windows
+    // facing the camera reflected them red and green)
+    bool ao = true, aoBounce = true, gi = true, ssr = true, env = false;
 } g_injSw;
 inline float InjAo() { return g_injSw.ao ? g_injAo : 0.0f; }
 inline float InjAoBounce() { return g_injSw.ao && g_injSw.aoBounce ? g_injAoBounce : 0.0f; }
@@ -46,7 +48,8 @@ FILETIME g_injIniSeen = {};
 // the light bounce's counts over 300 frames (one pixel in 61): rays meeting a surface, colour, bounce, pixels; shown in the menu
 uint64_t g_injGiSums[4] = {};
 float g_injGiStats[3] = {}; // last: share of rays meeting a surface, mean colour, mean bounce
-float g_injReflStats[3] = {}; // last: smooth enough %, reflection found %, from the probe %
+float g_injReflStats[3] = {};
+float g_injGiMean[3] = {}; // the frame's mean bounce, averaged over frames // last: smooth enough %, reflection found %, from the probe %
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
 // inject_light=1 (default): only what the injected composite uses (G-buffer copies, the passes from the depth, the world map); URTI's
@@ -355,7 +358,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     {
         g_inj.mvReadbackFull[k] = false;
         const uint32_t* v = nullptr;
-        const D3D12_RANGE range = { 0, 72 };
+        const D3D12_RANGE range = { 0, 84 };
         if (SUCCEEDED(g_inj.mvReadback[k]->Map(0, &range, (void**)&v)) && v)
         {
             // only frames where the camera moves tell the conventions apart: there, the previous colour without motion differs
@@ -364,6 +367,9 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 g_inj.ssrSums[i - 6] += v[i];
             for (int i = 14; i < 18; i++)
                 g_injGiSums[i - 14] += v[i];
+            if (v[17] > 100)
+                for (int c = 0; c < 3; c++)
+                    g_injGiMean[c] = 0.9f * g_injGiMean[c] + 0.1f * float(v[18 + c]) / float(v[17]) / 1000.0f;
             if (++g_inj.ssrFrames >= 300)
             {
                 const double n = double(std::max<uint64_t>(g_inj.ssrSums[0], 1));
@@ -716,7 +722,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     uint32_t matPitch, gnPitch;
                     float right[3], up[3], fwd[3], roughMax, ssrStrength, wet, worldUp[3], camPos[3], envMinDist, envStrength;
                     uint32_t albPitch;
-                    float giStrength, giRadius, aoBounce;
+                    float giStrength, giRadius, aoBounce, giMean[3];
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u) | 262144u | 524288u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
@@ -728,7 +734,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                          in.matPitch, in.gnPitch, { cam.right[0], cam.right[1], cam.right[2] }, { cam.up[0], cam.up[1], cam.up[2] },
                          { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, InjSsr(), g_injWet,
                          // (Unreal's world: z up; in camera space, its components along the camera's axes)
-                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, InjEnv(), in.gbAlbPitch, InjGi(), g_injGiRadius, InjAoBounce() };
+                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, InjEnv(), in.gbAlbPitch, InjGi(), g_injGiRadius, InjAoBounce(), { g_injGiMean[0], g_injGiMean[1], g_injGiMean[2] } };
                 void* cbData = nullptr;
                 if (FAILED(g_inj.constants[k]->Map(0, nullptr, &cbData)) || !cbData)
                     return nullptr;
@@ -1012,7 +1018,7 @@ void InjPreset(int k)
     };
     const P& p = presets[std::clamp(k, 0, 3)];
     g_injOff = false;
-    g_injSw.ao = g_injSw.aoBounce = g_injSw.ssr = g_injSw.env = true, g_injSw.gi = p.giOn;
+    g_injSw.ao = g_injSw.aoBounce = g_injSw.ssr = true, g_injSw.gi = p.giOn;
     g_injAo = p.ao, g_injAoRadius = p.aoRadius, g_injDarkMax = p.dark, g_injAoBounce = 1.0f;
     g_injGi = std::max(p.gi, g_injSw.gi ? 0.1f : 0.0f), g_injGiRadius = p.giRadius, g_injSsr = p.ssr, g_injRoughMax = p.rough, g_injEnv = p.env, g_injWet = 0.0f;
 }
@@ -1051,7 +1057,7 @@ void InjOverlay(effect_runtime*)
     ImGui::SeparatorText("Global illumination (light bounce)");
     ImGui::Checkbox("On##gi", &g_injSw.gi);
     ImGui::BeginDisabled(!g_injSw.gi);
-    ImGui::SliderFloat("Strength##gi", &g_injGi, 0.0f, 3.0f, "%.2f");
+    ImGui::SliderFloat("Strength##gi", &g_injGi, 0.0f, 4.0f, "%.2f");
     ImGui::SliderFloat("Reach (m)##gi", &g_injGiRadius, 1.0f, 8.0f, "%.1f");
     ImGui::EndDisabled();
     ImGui::TextDisabled("rays meeting a surface %.0f %%, mean colour %.2f, mean bounce %.4f", 100.0f * g_injGiStats[0], g_injGiStats[1], g_injGiStats[2]);
@@ -1060,7 +1066,7 @@ void InjOverlay(effect_runtime*)
     ImGui::BeginDisabled(!g_injSw.ssr);
     ImGui::SliderFloat("Strength##ssr", &g_injSsr, 0.0f, 2.0f, "%.2f");
     ImGui::SliderFloat("Roughest surface reflecting##ssr", &g_injRoughMax, 0.1f, 0.8f, "%.2f");
-    ImGui::Checkbox("Environment probe (what the screen does not show)##env", &g_injSw.env);
+    ImGui::Checkbox("Environment probe (what the screen does not show; test)##env", &g_injSw.env);
     ImGui::BeginDisabled(!g_injSw.env);
     ImGui::SliderFloat("Probe strength##env", &g_injEnv, 0.0f, 1.5f, "%.2f");
     ImGui::EndDisabled();

@@ -98,6 +98,9 @@ cbuffer Constants : register(b0)
     float giStrength;  // light bounce (0: none)
     float giRadius;    // metres a bounce ray goes (more far away)
     float aoBounce;    // 0 to 1: the occlusion lets bright surfaces keep the light they bounce among themselves (coloured, not grey)
+    float giMeanR;     // the frame's mean bounce (a few frames' average): the bounce is added around it, the image's mean light unchanged
+    float giMeanG;
+    float giMeanB;
 };
 
 static const uint kEnvW = 256, kEnvH = 128;
@@ -611,19 +614,28 @@ float4 ps(float4 position : SV_Position) : SV_Target
             if (histOk)
                 gi = lerp(hGI, gi, 0.1);
             const float3 alb = AlbedoAt(p);
-            const float3 bounceLight = alb * (1.0 - metal) * Expand(gi) * giStrength * saturate((80.0 - P.z) / 30.0);
+            // (around the frame's mean: light added near what lights the point, taken from where nothing does. Added alone, the game's
+            // exposure took it back over the whole image: nothing seen, and the brightness pumped as the camera moved)
+            const float3 E = Expand(gi);
+            const float3 bounceLight = alb * (1.0 - metal) * (E - float3(giMeanR, giMeanG, giMeanB)) * giStrength * 3.0 * saturate((80.0 - P.z) / 30.0);
+            if (counted)
+            {
+                mvCheck.InterlockedAdd(72, uint(min(E.r, 50.0) * 1000.0));
+                mvCheck.InterlockedAdd(76, uint(min(E.g, 50.0) * 1000.0));
+                mvCheck.InterlockedAdd(80, uint(min(E.b, 50.0) * 1000.0));
+            }
             // counts (bytes 56 on: rays meeting a surface, the colour's luminance x 1000, the bounce's x 1000, pixels)
             if (counted)
             {
                 mvCheck.InterlockedAdd(56, hits);
                 mvCheck.InterlockedAdd(60, uint(saturate(Luma(alb)) * 1000.0));
-                mvCheck.InterlockedAdd(64, uint(min(Luma(bounceLight), 4.0) * 1000.0));
+                mvCheck.InterlockedAdd(64, uint(min(abs(Luma(bounceLight)), 4.0) * 1000.0));
                 mvCheck.InterlockedAdd(68, 1);
             }
             if (flags & 262144)
-                return float4(bounceLight, 1);
+                return float4(max(bounceLight, 0.0) + float3(0, 0, max(-Luma(bounceLight), 0.0)), 1); // (blue: light taken)
             if (all(isfinite(bounceLight)))
-                c += bounceLight;
+                c = max(c + bounceLight, c * 0.6);
         }
         float3 cwRaw = 0; // reflected light x weight, this frame
         float wRaw = 0;
