@@ -1886,6 +1886,8 @@ void OnBeginEffects(effect_runtime* runtime, command_list* cmd, resource_view, r
         return;
     if (InjLightActive())
     {
+        // (the settings still read: the engine profile's G-buffer layout, the normals' copy among them; without them no reflection)
+        LiveHotReload(g.device);
         LiveInjectPublishLight();
         live.frame++;
         return;
