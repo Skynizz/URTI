@@ -343,6 +343,21 @@ void vs(uint id : SV_VertexID, out float4 position : SV_Position)
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
+float Hash2(int2 q)
+{
+    uint h = uint(q.x) * 73856093u ^ uint(q.y) * 19349663u;
+    h ^= h >> 13, h *= 0x5bd1e995u, h ^= h >> 15;
+    return float(h & 0xFFFF) / 65535.0;
+}
+
+float ValueNoise(float2 x) // smooth noise, one value per unit cell
+{
+    const int2 i = int2(floor(x));
+    float2 f = frac(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(Hash2(i), Hash2(i + int2(1, 0)), f.x), lerp(Hash2(i + int2(0, 1)), Hash2(i + int2(1, 1)), f.x), f.y);
+}
+
 float4 ps(float4 position : SV_Position) : SV_Target
 {
     const int2 p = int2(position.xy);
@@ -468,9 +483,21 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const uint model = (mv8 >> 24) & 15;
         const float3 P = ViewPos(p);
         const float3 N = ViewNormal(p);
-        // rain: what faces the sky gets a film of water (smoother; the steeper, the less)
+        // rain (inject_wet): what faces the sky is damp (darker, smoother) and puddles lie in patches fixed in the world (a noise of the
+        // ground's place, metres: they stay where they are when the camera moves). In a puddle the water hides the ground (much darker) and
+        // reflects like a mirror: what makes a puddle visible is the contrast, water's own reflectance (2 %) alone changed nothing seen.
+        // Unreal's default lit surfaces only (model 1: not the characters' skin, hair, cloth or foliage)
         const float facingUp = saturate((dot(N, float3(worldUpX, worldUpY, worldUpZ)) - 0.6) / 0.35);
-        rough = lerp(rough, min(rough, 0.08), wet * facingUp);
+        const float damp = model == 1 ? wet * facingUp : 0.0;
+        float puddle = 0;
+        if (damp > 0)
+        {
+            const float2 g = float3(camX, camY, camZ).xy + ToWorld(P).xy;
+            const float n = 0.65 * ValueNoise(g * 0.22) + 0.35 * ValueNoise(g * 0.8 + 17.0);
+            puddle = saturate((n - (1.0 - 0.5 * wet)) * 7.0) * facingUp;
+        }
+        rough = lerp(lerp(rough, min(rough, 0.3), damp), 0.03, puddle);
+        c *= lerp(1.0, 0.72, damp * (1.0 - puddle)) * lerp(1.0, 0.35, puddle);
         // counts on one pixel in 61 (bytes 24 on: examined, lit model, facing up, smooth enough, a reflection found; sums x 1000 of roughness and normal's up)
         const bool counted = uint(p.x + p.y * 7) % 61 == 0;
         if (counted)
@@ -530,7 +557,8 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 const float f0 = lerp(lerp(0.08 * specular, 0.9, metal), 0.02, wet * facingUp * (1.0 - metal));
                 const float cosV = saturate(dot(-normalize(P), N));
                 const float fresnel = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
-                const float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
+                float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
+                w = lerp(w, max(w, 0.75 * hit.w), puddle); // (a puddle: the reflection over a ground the water darkened)
                 if (all(isfinite(reflected)))
                     cwRaw = max(reflected, 0.0) * w, wRaw = w;
             }
