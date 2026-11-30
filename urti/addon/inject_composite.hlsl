@@ -121,8 +121,9 @@ float4 EnvSample(float3 d)
         const int2 o = int2(k & 1, k >> 1);
         const int2 c = int2((i.x + o.x + int(kEnvW)) % int(kEnvW), clamp(i.y + o.y, 0, int(kEnvH) - 1));
         const uint2 v = envMap.Load2(EnvAddr(c));
-        const float filled = f16tof32(v.y >> 16) > 0.5 ? 1.0 : 0.0;
+        // (filled: exactly the half float 1 the writes put there; a colour no write can give is refused too)
         const float3 col = float3(f16tof32(v.x), f16tof32(v.x >> 16), f16tof32(v.y));
+        const float filled = (v.y >> 16) == 0x3C00u && all(col >= 0.0) && all(col <= 30000.0) ? 1.0 : 0.0;
         const float bw = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * filled;
         if (all(isfinite(col)))
             s += float4(col * bw, bw);
@@ -447,9 +448,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
         if ((uint(p.x) & 3) == (ph & 3) && (uint(p.y) & 3) == (ph >> 2))
         {
             const float3 Pe = ViewPos(p);
-            if (Pe.z > envMinDist && all(isfinite(game)))
+            const float3 de = normalize(ToWorld(Pe));
+            // (the sky, depth 0, only above the horizon: a pixel without depth below it is not sky)
+            const bool sky = Pe.z > 1e5;
+            if (Pe.z > envMinDist && (!sky || de.z > -0.02) && all(isfinite(game)) && all(isfinite(de)))
             {
-                const uint a = EnvAddr(clamp(int2(EnvCoord(normalize(ToWorld(Pe)))), int2(0, 0), int2(kEnvW - 1, kEnvH - 1)));
+                const uint a = EnvAddr(clamp(int2(EnvCoord(de)), int2(0, 0), int2(kEnvW - 1, kEnvH - 1)));
                 const uint2 o = envMap.Load2(a);
                 const float3 oc = float3(f16tof32(o.x), f16tof32(o.x >> 16), f16tof32(o.y));
                 const float3 nc = min(max(game, 0.0), 30000.0);

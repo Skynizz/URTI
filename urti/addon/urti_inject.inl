@@ -123,6 +123,7 @@ struct InjGpu
     ComPtr<ID3D12RootSignature> rsWorld;
     ComPtr<ID3D12PipelineState> psoWorld;
     ComPtr<ID3D12Resource> world, worldConstants[kInjRing];
+    ComPtr<ID3D12Resource> envZero; // zeros copied into it once (cells never written by any frame stay "never seen")
     ComPtr<ID3D12Resource> env; // the environment probe (inject_composite.hlsl): 256 x 128 cells of 8 bytes, always in the unordered access state
     bool worldFailed = false;
     // URTI's own history (inject_composite.hlsl): 16 bytes per pixel, two, written in turn
@@ -636,7 +637,23 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_inj.env))))
                     g_inj.env = nullptr;
                 else
-                    Log("URTI inject: environment probe 256x128 (reflections the screen misses)");
+                {
+                    // cleared once: the cells looking down (never written: no far pixel there) held other colours, and metal windows facing
+                    // the camera reflected them red and green
+                    void* z = nullptr;
+                    g_inj.envZero = MakeBuffer(g_inj.device.Get(), bd.Width, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    if (g_inj.envZero && SUCCEEDED(g_inj.envZero->Map(0, nullptr, &z)) && z)
+                    {
+                        std::memset(z, 0, size_t(bd.Width));
+                        g_inj.envZero->Unmap(0, nullptr);
+                        InjTransition(l, g_inj.env.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                        l->CopyBufferRegion(g_inj.env.Get(), 0, g_inj.envZero.Get(), 0, bd.Width);
+                        InjTransition(l, g_inj.env.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        Log("URTI inject: environment probe 256x128 (reflections the screen misses)");
+                    }
+                    else
+                        g_inj.env = nullptr;
+                }
             }
             const bool envOk = g_inj.env && depthOk && g_injEnv > 0;
             const uint32_t hOut = g_inj.histCur, hIn = hOut ^ 1;
