@@ -30,6 +30,11 @@ RWByteAddressBuffer mvCheck : register(u1);
 // game's motion vectors, refused where the distance no longer matches (a newly uncovered point)
 ByteAddressBuffer histPrev : register(t11);
 RWByteAddressBuffer histOut : register(u2);
+// environment probe (flag 16384): a panorama of what lies far from the camera, and of the sky, by world direction (256 x 128, uint2 per
+// cell: red green, blue and filled in half floats). Filled a little every frame from the game's colour of far pixels, so it also holds
+// what is behind the camera once it has been seen. Reflections the screen misses (a window seen from the front reflects what is behind
+// the camera, a puddle the sky above the screen) take their colour there: the reflection probe engines place by hand, made as one plays
+RWByteAddressBuffer envMap : register(u3);
 
 cbuffer Constants : register(b0)
 {
@@ -48,7 +53,7 @@ cbuffer Constants : register(b0)
                       // 32 URTI's computation present (mask, reflections, bounce), 64 occlusion from the depth, 128 reflections traced in the depth;
                       // views (inject_flags): 256 Unreal's material (red roughness, green metallic, blue shading model / 15), 512 normals in camera
                       // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
-                      // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid
+                      // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -82,7 +87,39 @@ cbuffer Constants : register(b0)
     float camX;        // the camera's place in the world (metres), for the world map
     float camY;
     float camZ;
+    float envMinDist;  // metres: pixels further than this fill the environment probe
+    float envStrength; // reflections taken from the probe (0: none)
 };
+
+static const uint kEnvW = 256, kEnvH = 128;
+
+uint EnvAddr(int2 c) { return (uint(c.y) * kEnvW + uint(c.x)) * 8; }
+
+float2 EnvCoord(float3 d) // world direction (z up) -> probe cell coordinates
+{
+    return float2((atan2(d.y, d.x) / 6.2831853 + 0.5) * kEnvW, acos(clamp(d.z, -1.0, 1.0)) / 3.14159265 * kEnvH);
+}
+
+// the probe in a world direction, between its four nearest cells (w = 0: never seen)
+float4 EnvSample(float3 d)
+{
+    const float2 m = EnvCoord(d) - 0.5;
+    const int2 i = int2(floor(m));
+    const float2 f = m - i;
+    float4 s = 0;
+    [unroll] for (uint k = 0; k < 4; k++)
+    {
+        const int2 o = int2(k & 1, k >> 1);
+        const int2 c = int2((i.x + o.x + int(kEnvW)) % int(kEnvW), clamp(i.y + o.y, 0, int(kEnvH) - 1));
+        const uint2 v = envMap.Load2(EnvAddr(c));
+        const float filled = f16tof32(v.y >> 16) > 0.5 ? 1.0 : 0.0;
+        const float3 col = float3(f16tof32(v.x), f16tof32(v.x >> 16), f16tof32(v.y));
+        const float bw = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * filled;
+        if (all(isfinite(col)))
+            s += float4(col * bw, bw);
+    }
+    return s.w > 0.25 ? float4(s.rgb / s.w, 1) : 0;
+}
 
 static const uint kSide = 128;
 static const float kCell[3] = { 0.25, 1.0, 4.0 };
@@ -329,6 +366,24 @@ float4 ps(float4 position : SV_Position) : SV_Target
     }
     const float3 game = c;
     float3 layers = 0;
+    // environment probe: one pixel in 16 each frame (turning), the far ones and the sky, blended slowly into the panorama
+    if (flags & 16384)
+    {
+        const uint ph = frameIndex & 15;
+        if ((uint(p.x) & 3) == (ph & 3) && (uint(p.y) & 3) == (ph >> 2))
+        {
+            const float3 Pe = ViewPos(p);
+            if (Pe.z > envMinDist && all(isfinite(game)))
+            {
+                const uint a = EnvAddr(clamp(int2(EnvCoord(normalize(ToWorld(Pe)))), int2(0, 0), int2(kEnvW - 1, kEnvH - 1)));
+                const uint2 o = envMap.Load2(a);
+                const float3 oc = float3(f16tof32(o.x), f16tof32(o.x >> 16), f16tof32(o.y));
+                const float3 nc = min(max(game, 0.0), 30000.0);
+                const float3 m = f16tof32(o.y >> 16) > 0.5 && all(isfinite(oc)) ? lerp(oc, nc, 0.06) : nc;
+                envMap.Store2(a, uint2(f32tof16(m.r) | (f32tof16(m.g) << 16), f32tof16(m.b) | (f32tof16(1.0) << 16)));
+            }
+        }
+    }
     // view: the world map seen from the camera (blocks of the scene, kept where the screen no longer shows them)
     if (flags & 4096)
     {
@@ -445,6 +500,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 const float4 w = TraceWorld(o, normalize(ToWorld(Rv)), 0.35);
                 if (w.w > 0)
                     reflected = w.rgb, hit.w = 0.5; // (coarse: a hint of what is there, not a mirror)
+            }
+            // still nothing: the environment probe in the reflected direction (less where the point is enclosed: indoors, under a roof)
+            if (hit.w <= 0 && (flags & 16384) && envStrength > 0)
+            {
+                const float4 e = EnvSample(normalize(ToWorld(Rv)));
+                if (e.w > 0)
+                {
+                    reflected = e.rgb, hit.w = envStrength * saturate(1.0 - darkAo * 1.5);
+                    if (counted)
+                        mvCheck.InterlockedAdd(52, 1);
+                }
             }
             if (hit.w > 0)
             {
