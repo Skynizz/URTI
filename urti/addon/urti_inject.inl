@@ -32,6 +32,21 @@ float g_injSsr = 1.0f, g_injRoughMax = 0.5f; // inject_ssr=, inject_rough_max=: 
 float g_injEnv = 0.8f, g_injEnvDist = 25.0f; // inject_env=, inject_env_dist= (m): the environment probe (strength of its reflections, 0 off; pixels further than this fill it)
 float g_injGi = 0.5f, g_injGiRadius = 3.0f, g_injAoBounce = 1.0f; // inject_gi=, inject_gi_radius= (m), inject_ao_bounce=: light bounce, coloured occlusion
 std::atomic<uint64_t> g_injGiUsed{ 0 };
+// each effect on or off (URTI's menu, urti.ini inject_ao_on= ...), its strength kept
+struct InjSwitches
+{
+    bool ao = true, aoBounce = true, gi = true, ssr = true, env = true;
+} g_injSw;
+inline float InjAo() { return g_injSw.ao ? g_injAo : 0.0f; }
+inline float InjAoBounce() { return g_injSw.ao && g_injSw.aoBounce ? g_injAoBounce : 0.0f; }
+inline float InjGi() { return g_injSw.gi ? g_injGi : 0.0f; }
+inline float InjSsr() { return g_injSw.ssr ? g_injSsr : 0.0f; }
+inline float InjEnv() { return g_injSw.ssr && g_injSw.env ? g_injEnv : 0.0f; }
+FILETIME g_injIniSeen = {};
+// the light bounce's counts over 300 frames (one pixel in 61): rays meeting a surface, colour, bounce, pixels; shown in the menu
+uint64_t g_injGiSums[4] = {};
+float g_injGiStats[3] = {}; // last: share of rays meeting a surface, mean colour, mean bounce
+float g_injReflStats[3] = {}; // last: smooth enough %, reflection found %, from the probe %
 float g_injWet = 0.0f;                        // inject_wet=: 0 dry, 1 soaked (surfaces facing up smoother, as after rain)
 bool g_injWorld = false;                      // inject_world=1: the world map (world_update.hlsl), reflections the screen misses traced in it
 // inject_light=1 (default): only what the injected composite uses (G-buffer copies, the passes from the depth, the world map); URTI's
@@ -340,13 +355,15 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     {
         g_inj.mvReadbackFull[k] = false;
         const uint32_t* v = nullptr;
-        const D3D12_RANGE range = { 0, 56 };
+        const D3D12_RANGE range = { 0, 72 };
         if (SUCCEEDED(g_inj.mvReadback[k]->Map(0, &range, (void**)&v)) && v)
         {
             // only frames where the camera moves tell the conventions apart: there, the previous colour without motion differs
             // reflections from the depth: counted every frame
             for (int i = 6; i < 14; i++)
                 g_inj.ssrSums[i - 6] += v[i];
+            for (int i = 14; i < 18; i++)
+                g_injGiSums[i - 14] += v[i];
             if (++g_inj.ssrFrames >= 300)
             {
                 const double n = double(std::max<uint64_t>(g_inj.ssrSums[0], 1));
@@ -354,6 +371,12 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     "mean roughness byte %.3f, mean up of the normal %.3f",
                     (unsigned long long)g_inj.ssrSums[0], 100.0 * g_inj.ssrSums[1] / n, 100.0 * g_inj.ssrSums[2] / n, 100.0 * g_inj.ssrSums[3] / n, 100.0 * g_inj.ssrSums[4] / n, 100.0 * g_inj.ssrSums[7] / n,
                     g_inj.ssrSums[5] / n / 1000.0, g_inj.ssrSums[6] / n / 1000.0 * 2.0 - 1.0);
+                g_injReflStats[0] = float(100.0 * g_inj.ssrSums[3] / n), g_injReflStats[1] = float(100.0 * g_inj.ssrSums[4] / n), g_injReflStats[2] = float(100.0 * g_inj.ssrSums[7] / n);
+                const double gp = double(std::max<uint64_t>(g_injGiSums[3], 1));
+                g_injGiStats[0] = float(g_injGiSums[0] / gp / 2.0), g_injGiStats[1] = float(g_injGiSums[1] / gp / 1000.0), g_injGiStats[2] = float(g_injGiSums[2] / gp / 1000.0);
+                Log("URTI inject: light bounce over 300 frames: %llu pixels counted, %.1f %% of rays meet a surface, mean colour %.3f, mean bounce %.4f", (unsigned long long)g_injGiSums[3],
+                    100.0 * g_injGiStats[0], g_injGiStats[1], g_injGiStats[2]);
+                std::memset(g_injGiSums, 0, sizeof(g_injGiSums));
                 std::memset(g_inj.ssrSums, 0, sizeof(g_inj.ssrSums)), g_inj.ssrFrames = 0;
             }
             if (v[5] > 100 && v[0] > v[5] * 20)
@@ -491,7 +514,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 g_injNoDepthMark++;
             else if (!camOk)
                 g_injNoCam++;
-            if (ID3D12Resource* depth = reinterpret_cast<ID3D12Resource*>(mark.depth); depth && camOk && (g_injAo > 0 || g_injSsr > 0))
+            if (ID3D12Resource* depth = reinterpret_cast<ID3D12Resource*>(mark.depth); depth && camOk && (InjAo() > 0 || InjSsr() > 0 || InjGi() > 0))
             {
                 const D3D12_RESOURCE_DESC dd = depth->GetDesc();
                 UINT64 total = 0;
@@ -583,7 +606,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 }
             }
             // 1c. this frame's material and normals, for the reflections traced in the depth
-            const bool ssrOk = depthOk && g_injSsr > 0 && in.menuRefl && in.material && in.gnormal && in.matWidth == rd.Width && in.matHeight >= rd.Height &&
+            const bool ssrOk = depthOk && (InjSsr() > 0 || InjGi() > 0) && in.menuRefl && in.material && in.gnormal && in.matWidth == rd.Width && in.matHeight >= rd.Height &&
                                in.gnWidth == rd.Width && in.gnHeight >= rd.Height && g_injPresent.load() <= in.present + 8;
             if (depthOk)
             {
@@ -596,7 +619,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     g_injGbufSize++;
             }
             // 1c'. the surfaces' own colour, this frame's
-            const bool albOk = depthOk && (g_injGi > 0 || g_injAoBounce > 0) && in.gbAlbedo && in.gbAlbWidth == rd.Width && in.gbAlbHeight >= rd.Height &&
+            const bool albOk = depthOk && (InjGi() > 0 || InjAoBounce() > 0 || (g_injFlags & 524288u)) && in.gbAlbedo && in.gbAlbWidth == rd.Width && in.gbAlbHeight >= rd.Height &&
                                g_injPresent.load() <= in.present + 8;
             if (albOk)
             {
@@ -655,7 +678,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                         g_inj.env = nullptr;
                 }
             }
-            const bool envOk = g_inj.env && depthOk && g_injEnv > 0;
+            const bool envOk = g_inj.env && depthOk && InjEnv() > 0;
             const uint32_t hOut = g_inj.histCur, hIn = hOut ^ 1;
             const bool histPrevOk = histOk && g_inj.histWritten && g_injHistory;
             bool histDone = false;
@@ -696,16 +719,16 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                     float giStrength, giRadius, aoBounce;
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
-                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u) | 262144u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
+                         (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u) | 262144u | 524288u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
                              (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u) | (albOk ? 65536u : 0u) | (albOk && in.gbAlbBgra ? 131072u : 0u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
-                         cam.b * unit, cam.p00, cam.p11, -cam.jx, -cam.jy, g_injAoRadius, g_injAo, g_injAoFade[0], g_injAoFade[1],
+                         cam.b * unit, cam.p00, cam.p11, -cam.jx, -cam.jy, g_injAoRadius, InjAo(), g_injAoFade[0], g_injAoFade[1],
                          in.matPitch, in.gnPitch, { cam.right[0], cam.right[1], cam.right[2] }, { cam.up[0], cam.up[1], cam.up[2] },
-                         { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, g_injSsr, g_injWet,
+                         { -cam.back[0], -cam.back[1], -cam.back[2] }, g_injRoughMax, InjSsr(), g_injWet,
                          // (Unreal's world: z up; in camera space, its components along the camera's axes)
-                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, g_injEnv, in.gbAlbPitch, g_injGi, g_injGiRadius, g_injAoBounce };
+                         { cam.right[2], cam.up[2], -cam.back[2] }, { cam.pos[0] * unit, cam.pos[1] * unit, cam.pos[2] * unit }, g_injEnvDist, InjEnv(), in.gbAlbPitch, InjGi(), g_injGiRadius, InjAoBounce() };
                 void* cbData = nullptr;
                 if (FAILED(g_inj.constants[k]->Map(0, nullptr, &cbData)) || !cbData)
                     return nullptr;
@@ -826,7 +849,7 @@ void InjInitQueue(command_queue* queue)
 
 void InjReadIni(bool first)
 {
-    static FILETIME seen = {};
+    FILETIME& seen = g_injIniSeen;
     WIN32_FILE_ATTRIBUTE_DATA a = {};
     const std::string path = g_dir + "\\urti.ini";
     if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &a) || (!first && CompareFileTime(&a.ftLastWriteTime, &seen) == 0))
@@ -837,6 +860,7 @@ void InjReadIni(bool first)
     float mv[2] = { 1.0f, 1.0f }, occ = 0.0f, refl = 0.0f, dark = 0.5f, ao = 0.7f, aoRadius = 1.0f, fade[2] = { 10.0f, 35.0f }, ssr = 1.0f, roughMax = 0.5f, wet = 0.0f,
           worldDist = 150.0f, env = 0.8f, envDist = 25.0f, gi = 0.5f, giRadius = 3.0f, aoBounce = 1.0f;
     bool world = false, frameCam = false, history = true, light = true;
+    InjSwitches sw;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -863,6 +887,16 @@ void InjReadIni(bool first)
             world = std::atoi(line.c_str() + 13) != 0;
         if (line.rfind("inject_world_dist=", 0) == 0)
             worldDist = float(std::atof(line.c_str() + 18));
+        if (line.rfind("inject_ao_on=", 0) == 0)
+            sw.ao = std::atoi(line.c_str() + 13) != 0;
+        if (line.rfind("inject_ao_bounce_on=", 0) == 0)
+            sw.aoBounce = std::atoi(line.c_str() + 20) != 0;
+        if (line.rfind("inject_gi_on=", 0) == 0)
+            sw.gi = std::atoi(line.c_str() + 13) != 0;
+        if (line.rfind("inject_ssr_on=", 0) == 0)
+            sw.ssr = std::atoi(line.c_str() + 14) != 0;
+        if (line.rfind("inject_env_on=", 0) == 0)
+            sw.env = std::atoi(line.c_str() + 14) != 0;
         if (line.rfind("inject_gi=", 0) == 0)
             gi = float(std::atof(line.c_str() + 10));
         if (line.rfind("inject_gi_radius=", 0) == 0)
@@ -895,7 +929,7 @@ void InjReadIni(bool first)
         Log("URTI inject: world map %s", world ? "on" : "off");
     if (light != g_injLight)
         Log("URTI inject: light mode %s", light ? "on (URTI's own computation skipped)" : "off");
-    g_injFrameCam = frameCam, g_injHistory = history, g_injLight = light;
+    g_injFrameCam = frameCam, g_injHistory = history, g_injLight = light, g_injSw = sw;
     g_injGi = std::clamp(gi, 0.0f, 4.0f), g_injGiRadius = std::clamp(giRadius, 0.25f, 20.0f), g_injAoBounce = std::clamp(aoBounce, 0.0f, 1.0f);
     g_injEnv = std::clamp(env, 0.0f, 2.0f), g_injEnvDist = std::clamp(envDist, 2.0f, 500.0f);
     g_injWorld = world, g_injWorldDist = std::clamp(worldDist, 10.0f, 500.0f);
@@ -931,6 +965,126 @@ void InjPresent(swapchain* swap)
             (unsigned long long)g_injBusy.load(), (unsigned long long)g_injRefused.load());
 }
 
+// URTI's menu (a tab of ReShade's overlay): every effect on or off at once, its strength, presets, a view of each layer, saved into urti.ini
+void InjSaveIni()
+{
+    const std::string path = g_dir + "\\urti.ini";
+    std::vector<std::string> keep;
+    {
+        std::ifstream in(path);
+        for (std::string line; std::getline(in, line);)
+        {
+            static const char* managed[] = { "inject_off=", "inject_ao=", "inject_ao_radius=", "inject_dark_max=", "inject_ao_bounce=", "inject_gi=", "inject_gi_radius=",
+                                             "inject_ssr=", "inject_rough_max=", "inject_env=", "inject_wet=", "inject_flags=", "inject_ao_on=", "inject_ao_bounce_on=",
+                                             "inject_gi_on=", "inject_ssr_on=", "inject_env_on=" };
+            bool ours = false;
+            for (const char* k : managed)
+                ours |= line.rfind(k, 0) == 0;
+            if (!ours && !line.empty())
+                keep.push_back(line);
+        }
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& l : keep)
+        out << l << "\n";
+    char b[1024];
+    std::snprintf(b, sizeof(b),
+                  "inject_off=%d\ninject_ao_on=%d\ninject_ao=%.3f\ninject_ao_radius=%.3f\ninject_dark_max=%.3f\ninject_ao_bounce_on=%d\ninject_ao_bounce=%.3f\n"
+                  "inject_gi_on=%d\ninject_gi=%.3f\ninject_gi_radius=%.3f\ninject_ssr_on=%d\ninject_ssr=%.3f\ninject_rough_max=%.3f\ninject_env_on=%d\ninject_env=%.3f\n"
+                  "inject_wet=%.3f\ninject_flags=0\n",
+                  g_injOff ? 1 : 0, g_injSw.ao ? 1 : 0, g_injAo, g_injAoRadius, g_injDarkMax, g_injSw.aoBounce ? 1 : 0, g_injAoBounce, g_injSw.gi ? 1 : 0, g_injGi,
+                  g_injGiRadius, g_injSw.ssr ? 1 : 0, g_injSsr, g_injRoughMax, g_injSw.env ? 1 : 0, g_injEnv, g_injWet);
+    out << b;
+    out.close();
+    // (read back at once: the file's new time, so the next periodic read does not undo anything)
+    InjReadIni(false);
+    Log("URTI inject: menu settings saved into urti.ini");
+}
+
+void InjPreset(int k)
+{
+    struct P { float ao, aoRadius, dark, gi, giRadius, ssr, rough, env; bool giOn; };
+    static const P presets[] = {
+        { 0.7f, 1.0f, 0.5f, 0.0f, 3.0f, 1.0f, 0.5f, 0.8f, false }, // performance: no light bounce
+        { 0.7f, 1.0f, 0.5f, 0.8f, 3.0f, 1.0f, 0.5f, 0.8f, true },  // balanced
+        { 0.8f, 1.2f, 0.55f, 1.2f, 4.0f, 1.2f, 0.55f, 1.0f, true }, // quality
+        { 1.0f, 1.5f, 0.6f, 1.6f, 5.0f, 1.4f, 0.6f, 1.0f, true },   // cinematic
+    };
+    const P& p = presets[std::clamp(k, 0, 3)];
+    g_injOff = false;
+    g_injSw.ao = g_injSw.aoBounce = g_injSw.ssr = g_injSw.env = true, g_injSw.gi = p.giOn;
+    g_injAo = p.ao, g_injAoRadius = p.aoRadius, g_injDarkMax = p.dark, g_injAoBounce = 1.0f;
+    g_injGi = std::max(p.gi, g_injSw.gi ? 0.1f : 0.0f), g_injGiRadius = p.giRadius, g_injSsr = p.ssr, g_injRoughMax = p.rough, g_injEnv = p.env, g_injWet = 0.0f;
+}
+
+void InjOverlay(effect_runtime*)
+{
+    if (g_injMode != 2)
+    {
+        ImGui::TextWrapped("URTI's injection is off (urti.ini: inject=1, then restart the game).");
+        return;
+    }
+    ImGui::TextUnformatted("URTI: lighting traced in the game's own frame, before its upscaler");
+    bool on = !g_injOff;
+    if (ImGui::Checkbox("URTI on", &on))
+        g_injOff = !on;
+    ImGui::SameLine();
+    ImGui::TextDisabled("(F7: ReShade effects on / off)");
+    ImGui::SeparatorText("Presets");
+    static const char* names[] = { "Performance", "Balanced", "Quality", "Cinematic" };
+    for (int k = 0; k < 4; k++)
+    {
+        if (k)
+            ImGui::SameLine();
+        if (ImGui::Button(names[k]))
+            InjPreset(k);
+    }
+    ImGui::BeginDisabled(g_injOff);
+    ImGui::SeparatorText("Ambient occlusion");
+    ImGui::Checkbox("On##ao", &g_injSw.ao);
+    ImGui::BeginDisabled(!g_injSw.ao);
+    ImGui::SliderFloat("Strength##ao", &g_injAo, 0.0f, 1.5f, "%.2f");
+    ImGui::SliderFloat("Radius (m)##ao", &g_injAoRadius, 0.25f, 3.0f, "%.2f");
+    ImGui::SliderFloat("Darkest##ao", &g_injDarkMax, 0.2f, 0.9f, "%.2f");
+    ImGui::Checkbox("Coloured (light kept between bright surfaces)##aob", &g_injSw.aoBounce);
+    ImGui::EndDisabled();
+    ImGui::SeparatorText("Global illumination (light bounce)");
+    ImGui::Checkbox("On##gi", &g_injSw.gi);
+    ImGui::BeginDisabled(!g_injSw.gi);
+    ImGui::SliderFloat("Strength##gi", &g_injGi, 0.0f, 3.0f, "%.2f");
+    ImGui::SliderFloat("Reach (m)##gi", &g_injGiRadius, 1.0f, 8.0f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("rays meeting a surface %.0f %%, mean colour %.2f, mean bounce %.4f", 100.0f * g_injGiStats[0], g_injGiStats[1], g_injGiStats[2]);
+    ImGui::SeparatorText("Reflections");
+    ImGui::Checkbox("On##ssr", &g_injSw.ssr);
+    ImGui::BeginDisabled(!g_injSw.ssr);
+    ImGui::SliderFloat("Strength##ssr", &g_injSsr, 0.0f, 2.0f, "%.2f");
+    ImGui::SliderFloat("Roughest surface reflecting##ssr", &g_injRoughMax, 0.1f, 0.8f, "%.2f");
+    ImGui::Checkbox("Environment probe (what the screen does not show)##env", &g_injSw.env);
+    ImGui::BeginDisabled(!g_injSw.env);
+    ImGui::SliderFloat("Probe strength##env", &g_injEnv, 0.0f, 1.5f, "%.2f");
+    ImGui::EndDisabled();
+    ImGui::SliderFloat("Rain (wet ground, puddles)##wet", &g_injWet, 0.0f, 1.0f, "%.2f");
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("smooth enough %.0f %%, reflection found %.0f %%, from the probe %.0f %%", g_injReflStats[0], g_injReflStats[1], g_injReflStats[2]);
+    ImGui::EndDisabled();
+    ImGui::SeparatorText("View");
+    static const char* views[] = { "Final image", "Bounce light alone", "Surfaces' colour", "Material (roughness, metal)", "Normals", "Reflections found", "Environment probe" };
+    static const uint32_t viewFlags[] = { 0u, 262144u, 524288u, 256u, 512u, 1024u, 32768u };
+    int view = 0;
+    for (int k = 0; k < 7; k++)
+        if ((g_injFlags & ~8u) == viewFlags[k])
+            view = k;
+    if (ImGui::Combo("##view", &view, views, 7))
+        g_injFlags = (g_injFlags & 8u) | viewFlags[view];
+    ImGui::Separator();
+    if (ImGui::Button("Save into urti.ini"))
+        InjSaveIni();
+    ImGui::SameLine();
+    if (ImGui::Button("Reload urti.ini"))
+        g_injIniSeen = {}, InjReadIni(false);
+}
+
 void InjRegister()
 {
     InjReadIni(true);
@@ -939,5 +1093,6 @@ void InjRegister()
     reshade::register_event<reshade::addon_event::barrier>(InjBarrier);
     reshade::register_event<reshade::addon_event::reset_command_list>(InjReset);
     reshade::register_event<reshade::addon_event::init_command_queue>(InjInitQueue);
+    reshade::register_overlay("URTI", InjOverlay);
     Log("URTI inject: %s before the game's upscaler (motion vector scale %.3g, %.3g)", g_injMode == 1 ? "test (left half tinted red)" : "URTI's composite", g_injMvScale[0], g_injMvScale[1]);
 }

@@ -58,7 +58,7 @@ cbuffer Constants : register(b0)
                       // space, 1024 reflections found (green: how sure, red: smooth enough); 2048 world map: reflections the screen misses
                       // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe;
                       // view 32768: the probe from the camera; 65536 surfaces' own colour valid, 131072 in blue-green-red order; view 262144: the
-                      // light bounce alone
+                      // light bounce alone; view 524288: the surfaces' own colour
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -345,6 +345,12 @@ float MaskAt(int2 t)
 
 float3 SrgbToLinear(float3 c) { return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4)); }
 
+// light averaged over rays and frames in a compressed form (x / (1 + luminance)), expanded after: one ray meeting the sun or a lamp
+// counts for little instead of making a bright dot that flies from frame to frame (the upscaler takes it for a particle, and the game's
+// exposure jumped with it)
+float3 Compress(float3 x) { return x / (1.0 + dot(x, float3(0.2126, 0.7152, 0.0722))); }
+float3 Expand(float3 x) { return x / max(1.0 - dot(x, float3(0.2126, 0.7152, 0.0722)), 0.05); }
+
 float3 AlbedoAt(int2 p) // the surface's own colour (linear)
 {
     const uint v = gbAlbedo.Load(p.y * albPitch + p.x * 4);
@@ -358,8 +364,9 @@ float3 AlbedoAt(int2 p) // the surface's own colour (linear)
 // lobe around the normal, turned every frame, marched up to giRadius metres; a surface met gives its light (this frame's colour, its own
 // light and the game's), as much as it faces the point. Mean over the directions; a direction meeting nothing gives nothing (the sky
 // and the far are already in the game's own ambient light)
-float3 GatherBounce(float3 P, float3 N, float noise)
+float3 GatherBounce(float3 P, float3 N, float noise, out uint hits)
 {
+    hits = 0;
     const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 tx = normalize(cross(up, N)), ty = cross(N, tx);
     const float3 o = P + N * (0.03 + 0.002 * P.z);
@@ -386,7 +393,7 @@ float3 GatherBounce(float3 P, float3 N, float noise)
                 const float facing = saturate(dot(ViewNormal(int2(sc)), -d) * 2.0 + 0.1);
                 const float3 L = Unpack(cur, int2(sc));
                 if (all(isfinite(L)))
-                    sum += min(max(L, 0.0), 1000.0) * facing;
+                    sum += Compress(min(max(L, 0.0), 1000.0)) * facing, hits++;
                 break;
             }
             tPrev = t;
@@ -590,6 +597,8 @@ float4 ps(float4 position : SV_Position) : SV_Target
         }
         if (flags & 256)
             return float4(rough, metal, model / 15.0, 1);
+        if ((flags & 524288) && (flags & 65536))
+            return float4(AlbedoAt(p), 1);
         if (flags & 512)
             return float4(N * 0.5 + 0.5, 1);
         // light bounce
@@ -597,10 +606,20 @@ float4 ps(float4 position : SV_Position) : SV_Target
         if ((flags & 65536) && giStrength > 0 && model != 0 && P.z < 80.0)
         {
             const float gnoise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(3.31, 5.17), float2(0.06711056, 0.00583715))));
-            gi = GatherBounce(P, N, gnoise);
+            uint hits;
+            gi = GatherBounce(P, N, gnoise, hits);
             if (histOk)
                 gi = lerp(hGI, gi, 0.1);
-            const float3 bounceLight = AlbedoAt(p) * (1.0 - metal) * gi * giStrength * saturate((80.0 - P.z) / 30.0);
+            const float3 alb = AlbedoAt(p);
+            const float3 bounceLight = alb * (1.0 - metal) * Expand(gi) * giStrength * saturate((80.0 - P.z) / 30.0);
+            // counts (bytes 56 on: rays meeting a surface, the colour's luminance x 1000, the bounce's x 1000, pixels)
+            if (counted)
+            {
+                mvCheck.InterlockedAdd(56, hits);
+                mvCheck.InterlockedAdd(60, uint(saturate(Luma(alb)) * 1000.0));
+                mvCheck.InterlockedAdd(64, uint(min(Luma(bounceLight), 4.0) * 1000.0));
+                mvCheck.InterlockedAdd(68, 1);
+            }
             if (flags & 262144)
                 return float4(bounceLight, 1);
             if (all(isfinite(bounceLight)))
@@ -608,7 +627,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
         }
         float3 cwRaw = 0; // reflected light x weight, this frame
         float wRaw = 0;
-        if (model != 0 && rough < roughMax && P.z < 200.0)
+        if (ssrStrength > 0 && model != 0 && rough < roughMax && P.z < 200.0)
         {
             const float noise = frac(52.9829189 * frac(dot(float2(p) + float(frameIndex % 64) * float2(7.13, 3.71), float2(0.06711056, 0.00583715))));
             float3 Rv;
@@ -653,7 +672,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 float w = saturate(fresnel * hit.w * (1.0 - rough / roughMax) * ssrStrength);
                 w = lerp(w, max(w, 0.75 * hit.w), puddle); // (a puddle: the reflection over a ground the water darkened)
                 if (all(isfinite(reflected)))
-                    cwRaw = max(reflected, 0.0) * w, wRaw = w;
+                    cwRaw = Compress(max(reflected, 0.0)) * w, wRaw = w;
             }
         }
         // averaged with the history (weighted: a frame without a hit lowers the weight, not the colour)
@@ -662,7 +681,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
         if (histOk)
             cw = lerp(hCW, cwRaw, 0.12), wSum = lerp(hW, wRaw, 0.12);
         if (wSum > 1e-4)
-            c = lerp(c, cw / wSum, saturate(wSum));
+            c = lerp(c, Expand(cw / wSum), saturate(wSum));
         layers.g = max(layers.g, wSum);
         histOut.Store4((p.y * width + p.x) * 32, uint4(asuint(darkAo), asuint(viewZ), f32tof16(cw.r) | (f32tof16(cw.g) << 16), f32tof16(cw.b) | (f32tof16(wSum) << 16)));
         histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(f32tof16(gi.r) | (f32tof16(gi.g) << 16), f32tof16(gi.b)));
