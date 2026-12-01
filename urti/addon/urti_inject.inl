@@ -104,6 +104,10 @@ struct InjLast
     uint64_t colour = 0, depth = 0, motion = 0;
     D3D12_RESOURCE_STATES colourState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON, motionState = D3D12_RESOURCE_STATE_COMMON;
     uint32_t colourPresent = 0;
+    // the last render-sized image a compute pass writes (made an unordered access view, not yet left): Clair Obscur's upscaler input, written
+    // by the pass laying its translucency over the scene, read by DLSS in that state
+    uint64_t written = 0;
+    uint32_t writtenPresent = 0;
 } g_injLast;
 uint32_t g_injInListPresent = ~0u, g_injBarrierPresent = 0;
 std::atomic<uint64_t> g_injInList{ 0 }, g_injInListNoColour{ 0 }, g_injInListCompute{ 0 };
@@ -197,6 +201,8 @@ D3D12_RESOURCE_STATES InjState(resource_usage u)
     return u == resource_usage::general ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATES(uint32_t(u) & 0x7FFFFFFF);
 }
 
+ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* into = nullptr);
+
 void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const resource_usage* before, const resource_usage* after)
 {
     if (!g_injMode || g_engine.load(std::memory_order_relaxed) != Engine::unreal)
@@ -208,6 +214,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     bool output = false;
     InjMark mark;
     uint64_t looseColour = 0;
+    bool outputColour = false; // the screen-sized image is a colour image (an upscaler's output)
     D3D12_RESOURCE_STATES looseState = D3D12_RESOURCE_STATE_COMMON;
     for (uint32_t i = 0; i < count; i++)
     {
@@ -236,13 +243,17 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                 g_injLast.depth = h, g_injLast.depthState = st;
             else if (h == g_injLast.depth)
                 g_injLast.depthState = st;
+            if (toUav && InjColourFormat(d.texture.format))
+                g_injLast.written = h, g_injLast.writtenPresent = g_injPresent.load(std::memory_order_relaxed);
+            else if (h == g_injLast.written)
+                g_injLast.written = 0;
             if (toSrv && d.texture.format == format::r16g16_float)
                 g_injLast.motion = h, g_injLast.motionState = st;
             else if (h == g_injLast.motion)
                 g_injLast.motionState = st;
         }
         if (toUav && d.texture.width == sw && d.texture.height == sh)
-            output = true;
+            output = true, outputColour |= InjColourFormat(d.texture.format);
         else if (toSrv && renderSized && (before[i] & resource_usage::render_target) != 0 && InjColourFormat(d.texture.format))
             mark.colour = res[i].handle;
         // (already readable before this barrier: the game used it in an earlier pass; taken only if nothing better comes)
@@ -272,6 +283,42 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     // before URTI's list runs, which goes just before this one). Not one finished earlier in this same list: at URTI's place it is not drawn yet
     if (output && !mark.colour && looseColour)
         mark.colour = looseColour, mark.colourState = looseState, g_injColourEarlier++;
+    // an upscaler's output made writable alone, nothing render-sized with it (Clair Obscur: DLSS's inputs were made ready long before):
+    // URTI's composite recorded here, in the game's list, before the upscaler runs, over the last render-sized image a compute pass wrote
+    // (or else the last one finished as a render target). Only when the barrier shape found nothing lately
+    if (output && outputColour && !mark.colour && !looseColour && g_injMode == 2)
+    {
+        const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
+        InjMark lone;
+        bool go = false;
+        {
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
+            {
+                if (g_injLast.written && present <= g_injLast.writtenPresent + 1)
+                    lone.colour = g_injLast.written, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
+                else if (g_injLast.colour && present <= g_injLast.colourPresent + 1)
+                    lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState, go = true;
+                else
+                    g_injInListNoColour++;
+                if (go)
+                {
+                    g_injInListPresent = present;
+                    lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
+                    lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
+                }
+            }
+        }
+        ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+        if (go && l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        {
+            lone.hasCam = UeCurrentView(lone.cam);
+            std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+            if (g_inj.list && InjRecord(lone, l) && g_injInList.fetch_add(1) == 0)
+                Log("URTI inject: composite recorded inside the game's list, where its upscaler's output is made writable alone (its inputs were made ready earlier)");
+        }
+        return;
+    }
     static std::atomic<uint32_t> outputsAlone{ 0 };
     if (output && !mark.colour && outputsAlone.fetch_add(1) < 3)
     {
@@ -446,7 +493,7 @@ bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_
 }
 
 // URTI's list, on the colour (in the render target state)
-ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* into = nullptr)
+ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* into)
 {
     const uint32_t k = g_inj.next % kInjRing;
     // (into: recorded in the game's own list, which it executes itself; the ring of 8 is far ahead of the GPU)
