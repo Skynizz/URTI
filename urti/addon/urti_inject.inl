@@ -758,6 +758,21 @@ ID3D12PipelineState* InjPso(DXGI_FORMAT f, bool composite)
     return pso.Get();
 }
 
+// a resource of URTI's replaced (another size): kept 120 presents before its release, the GPU may still run lists using it (Clair Obscur:
+// its image went from 1488x836 to 1280x720, URTI's own image to draw into was released while the game's list still held it, the GPU hung)
+std::vector<std::pair<uint32_t, ComPtr<ID3D12Resource>>> g_injRetired;
+void InjRetire(ComPtr<ID3D12Resource>& r)
+{
+    if (r)
+        g_injRetired.emplace_back(g_injPresent.load(), r);
+    r.Reset();
+}
+void InjRetirePurge()
+{
+    const uint32_t now = g_injPresent.load();
+    g_injRetired.erase(std::remove_if(g_injRetired.begin(), g_injRetired.end(), [now](const auto& e) { return now > e.first + 120; }), g_injRetired.end());
+}
+
 // buffer copy of a texture (footprint of subresource 0); false if it cannot be made
 bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_STATES& state, ID3D12Resource* tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp)
 {
@@ -766,6 +781,7 @@ bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_
     g_inj.device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
     if (!buf || bytes < total)
     {
+        InjRetire(buf);
         buf = MakeBuffer(g_inj.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
         bytes = buf ? total : 0, state = D3D12_RESOURCE_STATE_COPY_DEST;
     }
@@ -868,6 +884,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
             std::memset(g_inj.mvSums, 0, sizeof(g_inj.mvSums)), g_inj.mvFrames = 0;
         }
     }
+    InjRetirePurge();
     ID3D12Resource* colour = reinterpret_cast<ID3D12Resource*>(mark.colour);
     const D3D12_RESOURCE_DESC rd = colour->GetDesc();
     const DXGI_FORMAT f = rd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : rd.Format;
@@ -926,7 +943,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
             D3D12_RESOURCE_DESC td = rd;
             td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, td.Alignment = 0;
             D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
-            g_inj.drawTarget = nullptr;
+            InjRetire(g_inj.drawTarget);
             if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_inj.drawTarget))))
             {
                 Log("URTI inject: no image of URTI's own to draw into (%llux%u format %d)", (unsigned long long)rd.Width, rd.Height, int(rd.Format));
@@ -983,7 +1000,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
         if (g_inj.colourBytes < colourTotal)
         {
             for (int k2 = 0; k2 < 2; k2++)
-                g_inj.colour[k2] = MakeBuffer(g_inj.device.Get(), colourTotal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST), g_inj.colourState[k2] = D3D12_RESOURCE_STATE_COPY_DEST;
+                InjRetire(g_inj.colour[k2]), g_inj.colour[k2] = MakeBuffer(g_inj.device.Get(), colourTotal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST), g_inj.colourState[k2] = D3D12_RESOURCE_STATE_COPY_DEST;
             g_inj.colourBytes = g_inj.colour[0] && g_inj.colour[1] ? colourTotal : 0;
             g_inj.prevValid = false;
         }
@@ -1033,6 +1050,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
                 g_inj.device->GetCopyableFootprints(&dd, 0, 1, 0, &dfp, nullptr, nullptr, &total);
                 if (!g_inj.depth || g_inj.depthBytes < total)
                 {
+                    InjRetire(g_inj.depth);
                     g_inj.depth = MakeBuffer(g_inj.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
                     g_inj.depthBytes = g_inj.depth ? total : 0, g_inj.depthStateOwn = D3D12_RESOURCE_STATE_COPY_DEST;
                 }
@@ -1155,7 +1173,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
                 bd.SampleDesc.Count = 1, bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                 for (int h = 0; h < 2; h++)
                 {
-                    g_inj.hist[h] = nullptr;
+                    InjRetire(g_inj.hist[h]);
                     if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_inj.hist[h]))))
                         g_inj.hist[h] = nullptr;
                     g_inj.histState[h] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
