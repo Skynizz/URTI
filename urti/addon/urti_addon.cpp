@@ -1071,15 +1071,28 @@ bool OnCreateDevice(device_api api, uint32_t&)
 {
     if (api != device_api::d3d12 || g_d3dDebugOn || GetFileAttributesA((g_dir + "\\urti_d3ddebug").c_str()) == INVALID_FILE_ATTRIBUTES)
         return false;
+    // the game's own debug layer loaded first (Agility SDK: beside its D3D12Core.dll, in the folder its executable names; found by name after)
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string dir = exe;
+    dir = dir.substr(0, dir.find_last_of("\\/"));
+    HMODULE layers = nullptr;
+    for (const char* sub : { "\\D3D12\\d3d12SDKLayers.dll", "\\d3d12SDKLayers.dll" })
+        if (!layers)
+            layers = LoadLibraryA((dir + sub).c_str());
     ComPtr<ID3D12Debug> debug;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+    const HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug));
+    char core[MAX_PATH] = "(not loaded)";
+    if (HMODULE m = GetModuleHandleA("D3D12Core.dll"))
+        GetModuleFileNameA(m, core, MAX_PATH);
+    if (SUCCEEDED(hr))
     {
         debug->EnableDebugLayer();
         g_d3dDebugOn = true;
-        Log("URTI: Direct3D 12's debug layer on (urti_d3ddebug): invalid calls written here");
+        Log("URTI: Direct3D 12's debug layer on (urti_d3ddebug): invalid calls written here (runtime %s)", core);
     }
     else
-        Log("URTI: Direct3D 12's debug layer unavailable (no d3d12SDKLayers.dll for this game)");
+        Log("URTI: Direct3D 12's debug layer unavailable (0x%08x; game's layers %s; runtime %s)", unsigned(hr), layers ? "loaded" : "not found", core);
     return false;
 }
 
