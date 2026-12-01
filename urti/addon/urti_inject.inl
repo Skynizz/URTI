@@ -111,6 +111,14 @@ struct InjLast
 } g_injLast;
 uint32_t g_injInListPresent = ~0u, g_injBarrierPresent = 0;
 std::atomic<uint64_t> g_injInList{ 0 }, g_injInListNoColour{ 0 }, g_injInListCompute{ 0 };
+// an upscaler's output just made writable alone (Clair Obscur): that list is armed, and URTI's composite recorded at the first pipeline the
+// upscaler's library binds in it (found in the call stack), that pipeline bound again after. Never at the barrier itself: Unreal keeps its
+// bound pipeline in mind, its next pass ran with URTI's and the GPU went down (2026-12-01); the upscaler sets all its own state, and Unreal
+// binds its own again after the upscaler
+std::atomic<uint64_t> g_injArmedList{ 0 };
+InjMark g_injArmedMark;
+uint32_t g_injArmedPresent = 0, g_injArmedBinds = 0;
+std::atomic<uint64_t> g_injArmed{ 0 }, g_injArmMissed{ 0 };
 std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 }, g_injColourEarlier{ 0 };
 // adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
 // 0 measured, 1 the game's, 2 URTI's own)
@@ -284,8 +292,9 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     if (output && !mark.colour && looseColour)
         mark.colour = looseColour, mark.colourState = looseState, g_injColourEarlier++;
     // an upscaler's output made writable alone, nothing render-sized with it (Clair Obscur: DLSS's inputs were made ready long before):
-    // URTI's composite recorded here, in the game's list, before the upscaler runs, over the last render-sized image a compute pass wrote
-    // (or else the last one finished as a render target). Only when the barrier shape found nothing lately
+    // this list armed, URTI's composite to be recorded in it at the upscaler's own first pipeline, over the last render-sized image a compute
+    // pass wrote (or else the last one finished as a render target). Only when the barrier shape found nothing lately; given up after 600
+    // arms without the upscaler found
     if (output && outputColour && !mark.colour && !looseColour && g_injMode == 2)
     {
         const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
@@ -293,7 +302,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         bool go = false;
         {
             std::lock_guard<std::mutex> lock(g_injMutex);
-            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
+            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120 && (g_injArmMissed.load() < 600 || g_injInList.load()))
             {
                 if (g_injLast.written && present <= g_injLast.writtenPresent + 1)
                     lone.colour = g_injLast.written, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
@@ -313,9 +322,13 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         if (go && l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
         {
             lone.hasCam = UeCurrentView(lone.cam);
-            std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
-            if (g_inj.list && InjRecord(lone, l) && g_injInList.fetch_add(1) == 0)
-                Log("URTI inject: composite recorded inside the game's list, where its upscaler's output is made writable alone (its inputs were made ready earlier)");
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            if (g_injArmedList.load())
+                g_injArmMissed++; // (the previous arm never met the upscaler)
+            g_injArmedMark = lone, g_injArmedPresent = present, g_injArmedBinds = 0;
+            g_injArmedList.store(cmd->get_native());
+            if (g_injArmed.fetch_add(1) == 0)
+                Log("URTI inject: an upscaler's output made writable alone: its list armed, URTI's composite to go at the upscaler's own first pipeline there");
         }
         return;
     }
@@ -1178,12 +1191,13 @@ void InjPresent(swapchain* swap)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
             "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu; "
-            "image from an earlier barrier %llu; inside the game's list before its upscaler %llu (no recent image %llu, upscaler on a compute queue %llu)",
+            "image from an earlier barrier %llu; inside the game's list before its upscaler %llu (no recent image %llu, upscaler on a compute queue %llu; lists armed %llu, upscaler not met %llu)",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
             (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load(),
             (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load(), (unsigned long long)g_injColourEarlier.load(),
-            (unsigned long long)g_injInList.load(), (unsigned long long)g_injInListNoColour.load(), (unsigned long long)g_injInListCompute.load());
+            (unsigned long long)g_injInList.load(), (unsigned long long)g_injInListNoColour.load(), (unsigned long long)g_injInListCompute.load(),
+            (unsigned long long)g_injArmed.load(), (unsigned long long)g_injArmMissed.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
@@ -1330,6 +1344,17 @@ void InjOverlay(effect_runtime*)
 }
 
 // the upscaler's pipelines: created from DLSS's, FSR's or XeSS's library (its frames in the call stack). Not frame generation's
+std::wstring InjModuleName(HMODULE m)
+{
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(m, path, MAX_PATH);
+    std::wstring name = path;
+    name = name.substr(name.find_last_of(L"\\/") + 1);
+    for (auto& ch : name)
+        ch = wchar_t(towlower(ch));
+    return name;
+}
+
 bool InjUpscalerModule(HMODULE m)
 {
     static std::mutex mutex;
@@ -1337,18 +1362,34 @@ bool InjUpscalerModule(HMODULE m)
     std::lock_guard<std::mutex> lock(mutex);
     if (const auto it = known.find(m); it != known.end())
         return it->second;
-    wchar_t path[MAX_PATH] = {};
-    GetModuleFileNameW(m, path, MAX_PATH);
-    std::wstring name = path;
-    name = name.substr(name.find_last_of(L"\\/") + 1);
-    for (auto& ch : name)
-        ch = wchar_t(towlower(ch));
-    const bool up = (name == L"nvngx_dlss.dll" || name == L"nvngx_dlssd.dll" || name.find(L"fidelityfx_upscaler") != std::wstring::npos ||
+    const std::wstring name = InjModuleName(m);
+    // (sl.dlss.dll: Streamline's DLSS, which drives nvngx_dlss.dll; never sl.dlss_g, frame generation)
+    const bool up = (name == L"nvngx_dlss.dll" || name == L"nvngx_dlssd.dll" || name == L"sl.dlss.dll" || name.find(L"fidelityfx_upscaler") != std::wstring::npos ||
                      name.find(L"ffx_fsr") != std::wstring::npos || name == L"libxess.dll");
     known[m] = up;
     if (up)
         Log("URTI inject: the upscaler's library %ls: its pipelines recognised", name.c_str());
     return up;
+}
+
+// the upscaler's library among the callers (its frames in the call stack); callers: the modules met, for the log
+bool InjUpscalerCaller(std::wstring* callers)
+{
+    void* frames[62] = {};
+    const USHORT n = RtlCaptureStackBackTrace(1, 62, frames, nullptr);
+    HMODULE last = nullptr;
+    for (USHORT i = 0; i < n; i++)
+    {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(frames[i]), &m) || !m)
+            continue;
+        if (InjUpscalerModule(m))
+            return true;
+        if (callers && m != last && callers->size() < 400)
+            *callers += (callers->empty() ? L"" : L" < ") + InjModuleName(m);
+        last = m;
+    }
+    return false;
 }
 
 void InjInitPipeline(device*, pipeline_layout, uint32_t, const pipeline_subobject*, pipeline pipe)
@@ -1377,6 +1418,38 @@ void InjBindPipeline(command_list* cmd, pipeline_stage, pipeline pipe)
     if (g_injMode != 2 || g_engine.load(std::memory_order_relaxed) != Engine::unreal || !pipe.handle)
         return;
     const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
+    // the armed list (an upscaler's output made writable alone in it): the upscaler's own first pipeline there takes URTI's composite
+    if (const uint64_t native = cmd->get_native(); g_injArmedList.load(std::memory_order_relaxed) == native)
+    {
+        static std::atomic<int> shown{ 0 };
+        std::wstring callers;
+        const bool up = InjUpscalerCaller(&callers);
+        InjMark armed;
+        bool go = false;
+        {
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            if (g_injArmedList.load() != native)
+                return;
+            if (present > g_injArmedPresent + 1)
+                g_injArmedList.store(0), g_injArmMissed++;
+            else if (up)
+                armed = g_injArmedMark, go = true, g_injArmedList.store(0);
+            else if (++g_injArmedBinds >= 64)
+                g_injArmedList.store(0), g_injArmMissed++;
+        }
+        if (!up && shown.fetch_add(1) < 8)
+            Log("URTI inject: armed list, a pipeline bound by: %ls", callers.c_str());
+        if (!go)
+            return;
+        ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(native);
+        std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+        const bool done = g_inj.list && InjRecord(armed, l);
+        // (always: URTI's pipeline may be bound even when it gave up half-way)
+        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(pipe.handle));
+        if (done && g_injInList.fetch_add(1) == 0)
+            Log("URTI inject: composite recorded inside the game's list, just before its upscaler's first pipeline (its output made writable alone earlier)");
+        return;
+    }
     InjMark mark;
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
