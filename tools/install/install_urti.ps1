@@ -105,4 +105,4 @@ if (Test-Path "$dir\urti.ini") {
     Copy-Item (Join-Path $Kit 'urti.ini') "$dir\urti.ini"
     "URTI: urti.ini written (defaults)"
 }
-"Next: start the game with DLSS (or FSR / XeSS / TSR) on; ReShade's menu (Home), tab URTI, section 'Adaptation to this game'."
+"Next: start the game with DLSS (or FSR / XeSS / TSR) on; ReShade's menu (Home), window URTI."
