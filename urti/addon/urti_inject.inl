@@ -350,8 +350,18 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             {
                 lone.hasCam = UeCurrentView(lone.cam);
                 std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+                // (with Direct3D's debug layer: its messages placed between these lines are URTI's)
+                static std::atomic<int> marked{ 0 };
+                const bool mark = g_d3dDebugOn && marked.fetch_add(1) < 3;
+                if (mark)
+                    Log("URTI inject: recording inside the game's list begins (colour %llx state 0x%x, depth %llx state 0x%x, motion %llx state 0x%x)", (unsigned long long)lone.colour,
+                        unsigned(lone.colourState), (unsigned long long)lone.depth, unsigned(lone.depthState), (unsigned long long)lone.motion, unsigned(lone.motionState));
                 const bool done = g_inj.list && InjRecord(lone, l);
+                if (mark)
+                    Log("URTI inject: URTI's commands recorded (%s); the game's state put back next", done ? "composite" : "given up");
                 InjRestore(cmd, l, *st);
+                if (mark)
+                    Log("URTI inject: recording inside the game's list ends");
                 if (done && g_injInList.fetch_add(1) == 0)
                     Log("URTI inject: composite recorded inside the game's list, where its upscaler's output is made writable alone; the game's state put back after it");
             }

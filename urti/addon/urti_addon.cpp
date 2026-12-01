@@ -25,6 +25,7 @@
 #include <reshade.hpp>
 
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -79,6 +80,9 @@ namespace
 // ------------------------------------------------------------------------------------------------
 
 std::string g_dir, g_logPath;
+// Direct3D 12's debug layer (a file urti_d3ddebug beside the add-on; the game must ship d3d12SDKLayers.dll, as Agility SDK games do, or the
+// Graphics Tools be installed): every invalid call written to URTI's log, with Direct3D's own words. For diagnosis only (slow)
+bool g_d3dDebugOn = false;
 std::vector<uint64_t> g_captureFrames;
 std::vector<uint64_t> g_photoFrames; // urti.ini photo_frames=: snapshots at these presents (sandbox, tests)
 uint32_t g_capturePresents = 4; // the capture lasts several presents (frame generation: one in two without a game draw)
@@ -1046,10 +1050,60 @@ bool OurDevice(device* dev)
 }
 
 void CamReaderInstall(void* device); // urti_camscan.inl
+void __stdcall OnD3dMessage(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR text, void*)
+{
+    if (severity > D3D12_MESSAGE_SEVERITY_ERROR)
+        return;
+    static std::mutex mutex;
+    static std::unordered_map<int, int> seen;
+    static int total = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (total >= 400 || ++seen[int(id)] > 3)
+            return;
+        total++;
+    }
+    Log("URTI d3d12 debug: %s %d: %s", severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ? "CORRUPTION" : "error", int(id), text ? text : "");
+}
+
+// before the game's device: the debug layer turned on (urti_d3ddebug)
+bool OnCreateDevice(device_api api, uint32_t&)
+{
+    if (api != device_api::d3d12 || g_d3dDebugOn || GetFileAttributesA((g_dir + "\\urti_d3ddebug").c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+    {
+        debug->EnableDebugLayer();
+        g_d3dDebugOn = true;
+        Log("URTI: Direct3D 12's debug layer on (urti_d3ddebug): invalid calls written here");
+    }
+    else
+        Log("URTI: Direct3D 12's debug layer unavailable (no d3d12SDKLayers.dll for this game)");
+    return false;
+}
+
 void OnInitDevice(device* dev)
 {
     if (dev->get_api() != device_api::d3d12)
         return;
+    if (g_d3dDebugOn)
+    {
+        ComPtr<ID3D12InfoQueue> q;
+        ComPtr<ID3D12InfoQueue1> q1;
+        ID3D12Device* d = reinterpret_cast<ID3D12Device*>(dev->get_native());
+        if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&q))))
+        {
+            q->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE);
+            q->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE);
+            q->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, FALSE);
+        }
+        DWORD cookie = 0;
+        if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&q1))) && SUCCEEDED(q1->RegisterMessageCallback(OnD3dMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie)))
+            Log("URTI: Direct3D 12's messages followed");
+        else
+            Log("URTI: Direct3D 12's messages cannot be followed (no ID3D12InfoQueue1)");
+    }
     PatchVtable(reinterpret_cast<void*>(dev->get_native()), 16, reinterpret_cast<void*>(&HookCreateRootSignature),
                 reinterpret_cast<void**>(&g_createRootSignature), "CreateRootSignature");
     CamReaderInstall(reinterpret_cast<void*>(dev->get_native()));
@@ -3366,6 +3420,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::destroy_resource>(OnGbufferDestroyResource);
         FrameMapRegister();
         InjRegister();
+        reshade::register_event<reshade::addon_event::create_device>(OnCreateDevice);
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
