@@ -142,6 +142,7 @@ struct InjLast
     uint64_t writtenDrawn = 0;
     uint32_t writtenDrawnPresent = 0;
     bool colourUsed = false; // (this colour already given URTI's composite: one frame, once)
+    uint32_t depthPresent = 0, motionPresent = 0;
 } g_injLast;
 // the upscaler's outputs and inputs seen in barriers holding both (Unreal pools its images: a few of each). A later barrier with one of
 // these outputs alone is that upscaler's, on a frame whose input was made readable before it, in another list (Stellar Blade: about one
@@ -355,7 +356,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                 g_injLast.colourState = st;
             if (toSrv && (d.texture.format == format::r32_g8_typeless || d.texture.format == format::d32_float_s8_uint || d.texture.format == format::r32_typeless ||
                           d.texture.format == format::d32_float))
-                g_injLast.depth = h, g_injLast.depthState = st;
+                g_injLast.depth = h, g_injLast.depthState = st, g_injLast.depthPresent = g_injPresent.load(std::memory_order_relaxed);
             else if (h == g_injLast.depth)
                 g_injLast.depthState = st;
             if (toUav && InjColourFormat(d.texture.format))
@@ -372,7 +373,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                     g_injLast.writtenDrawn = 0;
             }
             if (toSrv && d.texture.format == format::r16g16_float)
-                g_injLast.motion = h, g_injLast.motionState = st;
+                g_injLast.motion = h, g_injLast.motionState = st, g_injLast.motionPresent = g_injPresent.load(std::memory_order_relaxed);
             else if (h == g_injLast.motion)
                 g_injLast.motionState = st;
         }
@@ -422,36 +423,11 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         bool go = false, split = false, atOutput = false;
         {
             std::lock_guard<std::mutex> lock(g_injMutex);
-            // the upscaler's input finished earlier in this same list (and still the last one finished), this list not marked for the barrier
-            // shape: URTI goes inside it here, the input drawn by now
-            const auto seen = g_injSeen.find(cmd->get_native());
-            if (g_injInListPresent != present && seen != g_injSeen.end() && seen->second.colour && seen->second.colour == g_injLast.colour &&
-                !g_injMarks.count(cmd->get_native()) && !g_injLast.colourUsed && InjClaim(cmd->get_native()))
-            {
-                g_injLast.colourUsed = true;
-                lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState;
-                lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
-                lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
-                go = split = true;
-                g_injInListPresent = present;
-            }
-            // the upscaler's own output (seen before with its input), alone: its input made readable earlier, in another list. This
-            // frame's, if fresh and not given URTI's composite yet
-            else if (InjKnown(g_injKnownOut, 4, outHandle))
-            {
-                if (g_injLast.colour && !g_injLast.colourUsed && InjKnown(g_injKnownIn, 8, g_injLast.colour) && present <= g_injLast.colourPresent + 1 &&
-                    InjClaim(cmd->get_native()))
-                {
-                    lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState;
-                    lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
-                    lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
-                    go = atOutput = true;
-                    g_injLast.colourUsed = true;
-                    g_injBarrierPresent = present;
-                }
-                else
-                    g_injOutputStale++;
-            }
+            // an output of the upscaler alone (seen before in a barrier with its input): never taken. Stellar Blade: the image finished
+            // before it is drawn on again before the barrier holding both; URTI's composite there was covered, and the frame's right one
+            // refused as a second (the effect vanished). Counted: frames with only this are frames URTI misses
+            if (InjKnown(g_injKnownOut, 4, outHandle))
+                g_injOutputStale++;
             else if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
             {
                 if (g_injLast.writtenDrawn && present <= g_injLast.writtenDrawnPresent + 1)
@@ -466,9 +442,13 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                     go = false;
                 if (go)
                 {
+                    // (depth and motion vectors only made readable lately: an older one may have been released by the game since; Stellar
+                    // Blade crashed in the driver after its pause menu opened)
                     g_injInListPresent = present;
-                    lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
-                    lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
+                    if (present <= g_injLast.depthPresent + 1)
+                        lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
+                    if (present <= g_injLast.motionPresent + 1)
+                        lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
                 }
             }
         }
@@ -1883,8 +1863,8 @@ void InjPresent(swapchain* swap)
         lastStale = stale;
         std::memmove(seq, seq + 1, 63), seq[63] = c, seq[64] = 0;
         if (++at >= 64 && p % 600 == 0)
-            Log("URTI inject: last 64 presents (I inside the game's list at its upscaler's barrier, F at its output alone, B before the game's list, L inside it at a lone "
-                "output, o the output alone with no fresh input, . nothing, a digit: that many): %s; at the barrier %llu (given up %llu), at the output alone %llu, "
+            Log("URTI inject: last 64 presents (I inside the game's list at its upscaler's barrier, B before the game's list, L inside it at a lone "
+                "output, o the upscaler's output alone not taken, . nothing, a digit: that many): %s; at the barrier %llu (given up %llu), at the output alone %llu, "
                 "no fresh input %llu, input and output in two barriers %llu; a second composite refused in a frame: in its list %llu, too soon %llu, of which at the upscaler's barrier %llu (presents every %.2f ms)",
                 seq, (unsigned long long)now[0], (unsigned long long)g_injAtMarkFailed.load(), (unsigned long long)now[1], (unsigned long long)stale,
                 (unsigned long long)g_injSplit.load(), (unsigned long long)g_injSecondList.load(), (unsigned long long)g_injSecondTime.load(), (unsigned long long)g_injSecondAtMark.load(), g_injPresentMs);
@@ -2187,12 +2167,52 @@ void InjBindPipeline(command_list* cmd, pipeline_stage, pipeline pipe)
     }
 }
 
+// an image the game releases: forgotten everywhere URTI keeps one of its images (recorded later, it crashed the driver)
+void InjDestroy(device*, resource r)
+{
+    const uint64_t h = r.handle;
+    if (!h)
+        return;
+    std::lock_guard<std::mutex> lock(g_injMutex);
+    if (g_injLast.colour == h)
+        g_injLast.colour = 0;
+    if (g_injLast.depth == h)
+        g_injLast.depth = 0;
+    if (g_injLast.motion == h)
+        g_injLast.motion = 0;
+    if (g_injLast.written == h)
+        g_injLast.written = 0;
+    if (g_injLast.writtenDrawn == h)
+        g_injLast.writtenDrawn = 0;
+    for (uint64_t& k : g_injKnownOut)
+        if (k == h)
+            k = 0;
+    for (uint64_t& k : g_injKnownIn)
+        if (k == h)
+            k = 0;
+    for (auto it = g_injMarks.begin(); it != g_injMarks.end();)
+        if (it->second.colour == h || it->second.depth == h || it->second.motion == h)
+            it = g_injMarks.erase(it);
+        else
+            ++it;
+    for (auto& [list, s] : g_injSeen)
+    {
+        if (s.colour == h)
+            s.colour = 0;
+        if (s.depth == h)
+            s.depth = 0;
+        if (s.motion == h)
+            s.motion = 0;
+    }
+}
+
 void InjRegister()
 {
     InjReadIni(true);
     if (!g_injMode)
         return;
     reshade::register_event<reshade::addon_event::barrier>(InjBarrier);
+    reshade::register_event<reshade::addon_event::destroy_resource>(InjDestroy);
     reshade::register_event<reshade::addon_event::reset_command_list>(InjReset);
     reshade::register_event<reshade::addon_event::init_command_queue>(InjInitQueue);
     reshade::register_event<reshade::addon_event::init_pipeline>(InjInitPipeline);
