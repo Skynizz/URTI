@@ -487,18 +487,64 @@ bool UeRead(const uint8_t* cpu, float* f)
     return true;
 }
 
+// a constant buffer bound by the game in memory URTI did not note at its creation (another heap: Unreal Engine 5's GPU upload heap with
+// resizable BAR, a custom heap; a buffer made before the engine was recognised): mapped on its first binding when the CPU can read it.
+// Without it, Clair Obscur's camera was only ever read in the title screen's buffers, frozen there (the same place for four minutes of play)
+std::atomic<uint64_t> g_ueLateMapped{ 0 }, g_ueUnreadable{ 0 };
+bool UeMapLate(uint64_t handle)
+{
+    static std::mutex mutex;
+    static std::unordered_set<uint64_t> refused;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (refused.count(handle))
+        return false;
+    ID3D12Resource* r = reinterpret_cast<ID3D12Resource*>(handle);
+    D3D12_HEAP_PROPERTIES hp = {};
+    D3D12_HEAP_FLAGS hf = {};
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    // (reserved resources have no heap of their own: never asked)
+    bool readable = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && SUCCEEDED(r->GetHeapProperties(&hp, &hf)) &&
+                    (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE(5) /* GPU upload */ ||
+                     (hp.Type == D3D12_HEAP_TYPE_CUSTOM && hp.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE));
+    void* p = nullptr;
+    if (readable && (FAILED(r->Map(0, nullptr, &p)) || !p))
+        readable = false;
+    if (!readable)
+    {
+        if (refused.size() < 65536)
+            refused.insert(handle);
+        g_ueUnreadable.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    {
+        const uint64_t va = r->GetGPUVirtualAddress();
+        std::unique_lock<std::shared_mutex> vaLock(g_camVaMutex);
+        g_camByVa[va] = { r, static_cast<const uint8_t*>(p), d.Width };
+        g_camVaOfRes[handle] = va;
+    }
+    if (g_ueLateMapped.fetch_add(1) < 6)
+        Log("URTI ue: constant buffer of %llu bytes mapped when first bound (heap type %d, CPU page %d): it was not noted at its creation",
+            (unsigned long long)d.Width, int(hp.Type), int(hp.CPUPageProperty));
+    return true;
+}
+
 void OnUeCamPush(command_list*, shader_stage, pipeline_layout, uint32_t, const descriptor_table_update& u)
 {
     if (g_engine.load(std::memory_order_relaxed) != Engine::unreal || u.type != descriptor_type::constant_buffer || !u.count)
         return;
     const buffer_range& b = *static_cast<const buffer_range*>(u.descriptors);
+    if (!b.buffer.handle)
+        return;
     uint64_t va = 0;
+    for (int attempt = 0; attempt < 2 && !va; attempt++)
     {
-        std::shared_lock<std::shared_mutex> lock(g_camVaMutex);
-        const auto it = g_camVaOfRes.find(b.buffer.handle);
-        if (it == g_camVaOfRes.end())
+        {
+            std::shared_lock<std::shared_mutex> lock(g_camVaMutex);
+            if (const auto it = g_camVaOfRes.find(b.buffer.handle); it != g_camVaOfRes.end())
+                va = it->second + b.offset;
+        }
+        if (!va && (attempt || !UeMapLate(b.buffer.handle)))
             return;
-        va = it->second + b.offset;
     }
     // the same buffer is bound again by most passes: read once, then counted
     {
@@ -575,8 +621,9 @@ void UeCamPresent()
     else if (presents % 6000 == 603)
         g_ueLogLeft.store(0, std::memory_order_relaxed);
     if (g_engine.load(std::memory_order_relaxed) == Engine::unreal && ++presents % 1800 == 0)
-        Log("URTI ue: camera reads %llu, views %llu, secondary views set aside %llu, without jitter %llu; places %s", (unsigned long long)g_ueReads.load(),
-            (unsigned long long)g_ueAccepted.load(), (unsigned long long)g_ueSecondary.load(), (unsigned long long)g_ueNoJitter.load(), g_ueProj.load() ? "learnt" : "not found yet");
+        Log("URTI ue: camera reads %llu, views %llu, secondary views set aside %llu, without jitter %llu; places %s; constant buffers mapped when first bound %llu, "
+            "not readable by the CPU %llu", (unsigned long long)g_ueReads.load(), (unsigned long long)g_ueAccepted.load(), (unsigned long long)g_ueSecondary.load(),
+            (unsigned long long)g_ueNoJitter.load(), g_ueProj.load() ? "learnt" : "not found yet", (unsigned long long)g_ueLateMapped.load(), (unsigned long long)g_ueUnreadable.load());
 }
 
 // a camera is read from the game's memory (fixed buffer of urti.ini camera_cb, or Unreal Engine's View uniform buffer)
