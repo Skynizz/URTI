@@ -1440,7 +1440,8 @@ InjBind g_injBinds[] = {
 };
 constexpr int kInjBinds = int(sizeof(g_injBinds) / sizeof(g_injBinds[0]));
 int g_injCapture = -1; // the key being chosen in the menu (-1: none)
-uint32_t g_injOverlayPresent = 0; // the last present with URTI's menu drawn (a choice left waiting when the menu closed is cancelled)
+uint64_t g_injOverlayTime = 0; // when URTI's menu was last drawn (ms): a choice left waiting half a second after the menu closed is cancelled
+// (counted in presents, two of them, frame generation's presents between two drawings of the menu cancelled every choice at once)
 
 int InjMods()
 {
@@ -1497,7 +1498,7 @@ void InjKeys()
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     const bool front = pid == GetCurrentProcessId();
     const int mods = InjMods();
-    if (g_injCapture >= 0 && g_injPresent.load() > g_injOverlayPresent + 2)
+    if (g_injCapture >= 0 && GetTickCount64() > g_injOverlayTime + 500)
         g_injCapture = -1;
     for (int i = 0; i < kInjBinds; i++)
     {
@@ -1703,7 +1704,9 @@ void InjPreset(int k)
     };
     const P& p = presets[std::clamp(k, 0, 3)];
     g_injOff = false;
-    g_injSw.ao = g_injSw.aoBounce = g_injSw.ssr = true, g_injSw.gi = p.giOn;
+    // (the light bounce left as it is: without its denoiser it makes dots, and around the frame's mean it pumps as the camera turns; a preset
+    // turned it on in Stellar Blade, where the effect seemed to come and go)
+    g_injSw.ao = g_injSw.aoBounce = g_injSw.ssr = true;
     g_injAo = p.ao, g_injAoRadius = p.aoRadius, g_injDarkMax = p.dark, g_injAoBounce = 1.0f;
     g_injGi = std::max(p.gi, g_injSw.gi ? 0.1f : 0.0f), g_injGiRadius = p.giRadius, g_injSsr = p.ssr, g_injRoughMax = p.rough, g_injEnv = p.env, g_injWet = 0.0f;
 }
@@ -1721,7 +1724,7 @@ void InjOverlay(effect_runtime*)
         g_injOff = !on;
     ImGui::SameLine();
     ImGui::TextDisabled("(%s)", InjKeyName(g_injBinds[0].vk, g_injBinds[0].mods).c_str());
-    g_injOverlayPresent = g_injPresent.load();
+    g_injOverlayTime = GetTickCount64();
     if (ImGui::CollapsingHeader("Keys"))
     {
         // a key chosen: the button clicked, then the key pressed (with Ctrl, Shift or Alt if wanted); Escape cancels, Backspace removes it
@@ -1785,7 +1788,7 @@ void InjOverlay(effect_runtime*)
     ImGui::SliderFloat("Darkest##ao", &g_injDarkMax, 0.2f, 0.9f, "%.2f");
     ImGui::Checkbox("Coloured (light kept between bright surfaces)##aob", &g_injSw.aoBounce);
     ImGui::EndDisabled();
-    ImGui::SeparatorText("Global illumination (light bounce)");
+    ImGui::SeparatorText("Global illumination (light bounce, test: noisy, its brightness follows the image's)");
     ImGui::Checkbox("On##gi", &g_injSw.gi);
     ImGui::BeginDisabled(!g_injSw.gi);
     ImGui::SliderFloat("Strength##gi", &g_injGi, 0.0f, 4.0f, "%.2f");
