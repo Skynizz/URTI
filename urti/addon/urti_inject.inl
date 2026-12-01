@@ -299,10 +299,264 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
 InjListState* InjStateFor(command_list* cmd);
 void InjRestore(command_list* cmd, ID3D12GraphicsCommandList* l, const InjListState& s);
 
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// DLSS itself: the game's call into NVIDIA's NGX (_nvngx.dll, NVSDK_NGX_D3D12_EvaluateFeature) intercepted. Its parameters name the
+// upscaler's input colour, depth, motion vectors and output, and the call is made on the game's list exactly where DLSS runs: URTI's
+// composite recorded there, every frame, whatever barriers the game prepared it with (Stellar Blade: its barriers showed the place on
+// two real frames in three only, the effect came and went; frame generation on or off). DLSS's own commands are not seen through ReShade
+// (NGX records them itself): the call reaches ReShade's view of the list through a barrier of URTI's own, on a buffer of its own, issued
+// on that list just before DLSS; URTI records at that barrier (InjBarrier), then DLSS runs
+struct ID3D11Resource;
+struct NgxParameter // (NVIDIA's NVSDK_NGX_Parameter, declared as its header does: the same table of virtual functions)
+{
+    virtual void Set(const char*, unsigned long long) = 0;
+    virtual void Set(const char*, float) = 0;
+    virtual void Set(const char*, double) = 0;
+    virtual void Set(const char*, unsigned int) = 0;
+    virtual void Set(const char*, int) = 0;
+    virtual void Set(const char*, ID3D11Resource*) = 0;
+    virtual void Set(const char*, ID3D12Resource*) = 0;
+    virtual void Set(const char*, void*) = 0;
+    virtual int Get(const char*, unsigned long long*) const = 0;
+    virtual int Get(const char*, float*) const = 0;
+    virtual int Get(const char*, double*) const = 0;
+    virtual int Get(const char*, unsigned int*) const = 0;
+    virtual int Get(const char*, int*) const = 0;
+    virtual int Get(const char*, ID3D11Resource**) const = 0;
+    virtual int Get(const char*, ID3D12Resource**) const = 0;
+    virtual int Get(const char*, void**) const = 0;
+    virtual void Reset() = 0;
+};
+using PFN_NgxEvaluate = int(__cdecl*)(ID3D12GraphicsCommandList*, const void*, const void*, void*);
+PFN_NgxEvaluate g_ngxEvaluate = nullptr; // (the original, through its copied first instructions)
+bool g_ngxHooked = false, g_ngxFailed = false;
+ID3D12Resource* g_ngxSentinel = nullptr; // URTI's buffer: its barrier is the call's sign
+std::mutex g_ngxMutex;
+std::atomic<uint32_t> g_injNgxPresent{ 0 }; // the last present with URTI's composite at DLSS's call
+std::atomic<uint64_t> g_ngxCalls{ 0 }, g_ngxTaken{ 0 }, g_ngxOther{ 0 }, g_ngxUnseen{ 0 }, g_ngxNoState{ 0 }, g_injAtNgx{ 0 };
+// the call being made on this thread (set while URTI's barrier goes through ReShade)
+struct NgxCall
+{
+    bool on = false, seen = false;
+    uint64_t colour = 0, depth = 0, motion = 0;
+};
+thread_local NgxCall t_ngx;
+// every resource's state after the game's barriers (the call's images are in the states the game left them in)
+std::unordered_map<uint64_t, D3D12_RESOURCE_STATES> g_injResState;
+
+ID3D12Resource* NgxResource(const NgxParameter* p, const char* name)
+{
+    ID3D12Resource* r = nullptr;
+    if (p->Get(name, &r) == 1 && r)
+        return r;
+    void* v = nullptr;
+    if (p->Get(name, &v) == 1 && v)
+        return static_cast<ID3D12Resource*>(v);
+    return nullptr;
+}
+
+int __cdecl InjNgxEvaluate(ID3D12GraphicsCommandList* list, const void* handle, const void* params, void* callback)
+{
+    g_ngxCalls++;
+    const uint32_t sw = g_injScreenW.load(std::memory_order_relaxed), sh = g_injScreenH.load(std::memory_order_relaxed);
+    if (g_injMode == 2 && list && params && sw && g_ngxSentinel && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    {
+        const NgxParameter* p = static_cast<const NgxParameter*>(params);
+        ID3D12Resource* colour = NgxResource(p, "Color");
+        ID3D12Resource* output = NgxResource(p, "Output");
+        if (colour && output)
+        {
+            const D3D12_RESOURCE_DESC c = colour->GetDesc(), o = output->GetDesc();
+            // the upscaler's call (not frame generation's): an output of the screen's size, an input no larger
+            if (o.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && o.Width == sw && o.Height == sh && c.Width <= o.Width && c.Height <= o.Height)
+            {
+                t_ngx.on = true, t_ngx.seen = false;
+                t_ngx.colour = reinterpret_cast<uint64_t>(colour);
+                t_ngx.depth = reinterpret_cast<uint64_t>(NgxResource(p, "Depth"));
+                t_ngx.motion = reinterpret_cast<uint64_t>(NgxResource(p, "MotionVectors"));
+                D3D12_RESOURCE_BARRIER b = {};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                b.UAV.pResource = g_ngxSentinel;
+                list->ResourceBarrier(1, &b);
+                if (!t_ngx.seen)
+                    g_ngxUnseen++; // (a list ReShade does not wrap)
+                t_ngx.on = false;
+            }
+            else
+                g_ngxOther++;
+        }
+        else
+            g_ngxOther++;
+    }
+    return g_ngxEvaluate(list, handle, params, callback);
+}
+
+// the length of one of the instructions a function's first bytes usually hold (saving registers, making room on the stack), 0 for any
+// other: those are copied as they are, nothing in them depends on where they sit
+size_t InjPrologueLength(const uint8_t* p)
+{
+    if ((p[0] == 0x48 || p[0] == 0x4C) && p[1] == 0x89 && (p[2] & 0xC7) == 0x44 && p[3] == 0x24)
+        return 5; // mov [rsp+d8], reg
+    if ((p[0] == 0x48 || p[0] == 0x4C) && (p[1] == 0x89 || p[1] == 0x8B) && (p[2] & 0xC0) == 0xC0)
+        return 3; // mov reg, reg
+    if (p[0] >= 0x50 && p[0] <= 0x57)
+        return 1; // push
+    if ((p[0] == 0x40 || p[0] == 0x41) && p[1] >= 0x50 && p[1] <= 0x57)
+        return 2; // push (REX)
+    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC)
+        return 4; // sub rsp, imm8
+    if (p[0] == 0x48 && p[1] == 0x81 && p[2] == 0xEC)
+        return 7; // sub rsp, imm32
+    return 0;
+}
+
+bool InjHookFunction(void* target, void* hook, void** original)
+{
+    uint8_t* t = static_cast<uint8_t*>(target);
+    size_t n = 0;
+    while (n < 14)
+    {
+        const size_t k = InjPrologueLength(t + n);
+        if (!k)
+        {
+            Log("URTI inject: DLSS's call not intercepted: its first bytes %02x %02x %02x %02x %02x %02x %02x %02x at %zu", t[n], t[n + 1], t[n + 2], t[n + 3], t[n + 4], t[n + 5],
+                t[n + 6], t[n + 7], n);
+            return false;
+        }
+        n += k;
+    }
+    uint8_t* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!tramp)
+        return false;
+    // (the copied instructions, then an absolute jump back after them)
+    std::memcpy(tramp, t, n);
+    const uint8_t jmp[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    std::memcpy(tramp + n, jmp, 6);
+    const uint64_t back = reinterpret_cast<uint64_t>(t + n);
+    std::memcpy(tramp + n + 6, &back, 8);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    uint8_t patch[32];
+    std::memset(patch, 0x90, sizeof(patch));
+    std::memcpy(patch, jmp, 6);
+    const uint64_t to = reinterpret_cast<uint64_t>(hook);
+    std::memcpy(patch + 6, &to, 8);
+    DWORD old = 0;
+    if (!VirtualProtect(t, n, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    *original = tramp;
+    std::memcpy(t, patch, n);
+    VirtualProtect(t, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, n);
+    return true;
+}
+
+// (once _nvngx.dll is loaded, and URTI's device objects are made: tried every 60 presents)
+void InjNgxHook()
+{
+    std::lock_guard<std::mutex> lock(g_ngxMutex);
+    if (g_ngxHooked || g_ngxFailed || !g_inj.device)
+        return;
+    HMODULE m = GetModuleHandleW(L"_nvngx.dll");
+    if (!m)
+        return;
+    void* f = reinterpret_cast<void*>(GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature"));
+    if (!f)
+    {
+        g_ngxFailed = true;
+        return;
+    }
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = 256, rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1, rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_ngxSentinel))))
+    {
+        g_ngxFailed = true;
+        return;
+    }
+    void* original = nullptr;
+    if (!InjHookFunction(f, reinterpret_cast<void*>(&InjNgxEvaluate), &original))
+    {
+        g_ngxFailed = true;
+        return;
+    }
+    g_ngxEvaluate = reinterpret_cast<PFN_NgxEvaluate>(original);
+    g_ngxHooked = true;
+    Log("URTI inject: DLSS's call intercepted (_nvngx.dll NVSDK_NGX_D3D12_EvaluateFeature): URTI's composite recorded where DLSS runs");
+}
+
+// URTI's barrier on the game's list, seen by ReShade: DLSS runs next. URTI's composite recorded here
+void InjNgxInside(command_list* cmd)
+{
+    if (!t_ngx.on)
+        return;
+    t_ngx.seen = true;
+    const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
+    InjMark m;
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        const auto state = [](uint64_t h, D3D12_RESOURCE_STATES& s) {
+            const auto it = g_injResState.find(h);
+            if (it == g_injResState.end())
+                return false;
+            s = it->second;
+            return true;
+        };
+        if (!state(t_ngx.colour, m.colourState))
+        {
+            g_ngxNoState++;
+            return;
+        }
+        m.colour = t_ngx.colour;
+        if (t_ngx.depth && state(t_ngx.depth, m.depthState))
+            m.depth = t_ngx.depth;
+        if (t_ngx.motion && state(t_ngx.motion, m.motionState))
+            m.motion = t_ngx.motion;
+        if (!InjClaim(cmd->get_native()))
+            return;
+        g_injNgxPresent = present;
+        g_injBarrierPresent = present;
+    }
+    InjListState* st = InjStateFor(cmd);
+    if (!st->valid)
+    {
+        g_injStateUnknown++;
+        return;
+    }
+    m.hasCam = UeCurrentView(m.cam);
+    ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    bool done = false;
+    {
+        std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+        done = g_inj.list && InjRecord(m, l);
+        InjRestore(cmd, l, *st);
+    }
+    if (done && g_injAtNgx.fetch_add(1) == 0)
+        Log("URTI inject: composite recorded inside the game's list at DLSS's call; the game's state put back after it");
+    g_ngxTaken++;
+}
+
 void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const resource_usage* before, const resource_usage* after)
 {
     if (!g_injMode || g_engine.load(std::memory_order_relaxed) != Engine::unreal)
         return;
+    if (count == 1 && g_ngxSentinel && res[0].handle == reinterpret_cast<uint64_t>(g_ngxSentinel))
+    {
+        InjNgxInside(cmd);
+        return;
+    }
+    if (g_ngxHooked && count)
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        for (uint32_t i = 0; i < count; i++)
+            if (res[i].handle && before[i] != after[i])
+                g_injResState[res[i].handle] = InjState(after[i]);
+    }
+    // (DLSS's call found lately: the barriers' shape no longer places URTI; they are still followed)
+    const bool atNgx = g_injPresent.load(std::memory_order_relaxed) <= g_injNgxPresent.load(std::memory_order_relaxed) + 120 && g_injNgxPresent.load() != 0;
     const uint32_t sw = g_injScreenW.load(std::memory_order_relaxed), sh = g_injScreenH.load(std::memory_order_relaxed);
     // (a barrier of one image counts: the upscaler's output is made writable alone on some frames)
     if (!sw || !count)
@@ -416,6 +670,8 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     // URTI's composite recorded here, in the game's list, over the last render-sized image a compute pass wrote (or else the last one
     // finished as a render target), then the game's own state put back. Only when the barrier shape found nothing lately, and in a list
     // whose state was followed from its reset (DLSS's own commands are not seen: Streamline records them under ReShade)
+    if (atNgx)
+        return;
     if (output && outputColour && !mark.colour && !looseColour && g_injMode == 2)
     {
         const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
@@ -1830,6 +2086,8 @@ void InjPresent(swapchain* swap)
         InjReadIni(false);
     if (g_injMode == 2)
         InjKeys();
+    if (g_injMode == 2 && !g_ngxHooked && g_injPresent.load() % 60 == 0)
+        InjNgxHook();
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
@@ -1846,24 +2104,28 @@ void InjPresent(swapchain* swap)
     }
     // per present: B the barrier shape (URTI's list before the game's), L inside the game's list, . nothing (64 kept, logged with the counts)
     {
-        static uint64_t last[4] = {}, lastStale = 0;
+        static uint64_t last[5] = {}, lastStale = 0;
         static char seq[65] = {};
         static uint32_t at = 0;
-        const uint64_t now[4] = { g_injAtMark.load(), g_injAtOutput.load(), g_injDone.load(), g_injInList.load() };
+        const uint64_t now[5] = { g_injAtMark.load(), g_injAtOutput.load(), g_injDone.load(), g_injInList.load(), g_injAtNgx.load() };
         const uint64_t stale = g_injOutputStale.load();
         int n = 0;
         char c = '.';
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 5; k++)
             if (now[k] > last[k])
-                n += int(now[k] - last[k]), c = "IFBL"[k], last[k] = now[k];
+                n += int(now[k] - last[k]), c = "IFBLN"[k], last[k] = now[k];
         if (n >= 2)
             c = n > 9 ? '+' : char('0' + n);
         else if (!n && stale > lastStale)
             c = 'o';
         lastStale = stale;
         std::memmove(seq, seq + 1, 63), seq[63] = c, seq[64] = 0;
+        if (p % 600 == 0)
+            Log("URTI inject: DLSS's calls %llu: taken %llu, others (frame generation...) %llu, on a list ReShade does not see %llu, images of unknown state %llu",
+                (unsigned long long)g_ngxCalls.load(), (unsigned long long)g_ngxTaken.load(), (unsigned long long)g_ngxOther.load(), (unsigned long long)g_ngxUnseen.load(),
+                (unsigned long long)g_ngxNoState.load());
         if (++at >= 64 && p % 600 == 0)
-            Log("URTI inject: last 64 presents (I inside the game's list at its upscaler's barrier, B before the game's list, L inside it at a lone "
+            Log("URTI inject: last 64 presents (N at DLSS's call, I inside the game's list at its upscaler's barrier, B before the game's list, L inside it at a lone "
                 "output, o the upscaler's output alone not taken, . nothing, a digit: that many): %s; at the barrier %llu (given up %llu), at the output alone %llu, "
                 "no fresh input %llu, input and output in two barriers %llu; a second composite refused in a frame: in its list %llu, too soon %llu, of which at the upscaler's barrier %llu (presents every %.2f ms)",
                 seq, (unsigned long long)now[0], (unsigned long long)g_injAtMarkFailed.load(), (unsigned long long)now[1], (unsigned long long)stale,
@@ -2174,6 +2436,7 @@ void InjDestroy(device*, resource r)
     if (!h)
         return;
     std::lock_guard<std::mutex> lock(g_injMutex);
+    g_injResState.erase(h);
     if (g_injLast.colour == h)
         g_injLast.colour = 0;
     if (g_injLast.depth == h)
