@@ -95,6 +95,18 @@ struct InjSeen
     D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
 };
 std::unordered_map<uint64_t, InjSeen> g_injSeen;
+// the upscaler's own programs (DLSS, FSR, XeSS: pipelines created from their libraries), and the last render-sized image, depth and motion
+// vectors made readable in the frame, with their current state: URTI then goes into the game's list itself, just before the upscaler's
+// first pass, whatever barriers the game prepared it with (Clair Obscur)
+std::unordered_set<uint64_t> g_injUpscalerPsos;
+struct InjLast
+{
+    uint64_t colour = 0, depth = 0, motion = 0;
+    D3D12_RESOURCE_STATES colourState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON, motionState = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t colourPresent = 0;
+} g_injLast;
+uint32_t g_injInListPresent = ~0u, g_injBarrierPresent = 0;
+std::atomic<uint64_t> g_injInList{ 0 }, g_injInListNoColour{ 0 }, g_injInListCompute{ 0 };
 std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 }, g_injColourEarlier{ 0 };
 // adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
 // 0 measured, 1 the game's, 2 URTI's own)
@@ -210,6 +222,25 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         if (d.type != resource_type::texture_2d)
             continue;
         const bool renderSized = d.texture.width < sw && d.texture.width * 4 >= sw;
+        if (renderSized)
+        {
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            const uint64_t h = res[i].handle;
+            const D3D12_RESOURCE_STATES st = InjState(after[i]);
+            if (toSrv && (before[i] & resource_usage::render_target) != 0 && InjColourFormat(d.texture.format))
+                g_injLast.colour = h, g_injLast.colourState = st, g_injLast.colourPresent = g_injPresent.load(std::memory_order_relaxed);
+            else if (h == g_injLast.colour)
+                g_injLast.colourState = st;
+            if (toSrv && (d.texture.format == format::r32_g8_typeless || d.texture.format == format::d32_float_s8_uint || d.texture.format == format::r32_typeless ||
+                          d.texture.format == format::d32_float))
+                g_injLast.depth = h, g_injLast.depthState = st;
+            else if (h == g_injLast.depth)
+                g_injLast.depthState = st;
+            if (toSrv && d.texture.format == format::r16g16_float)
+                g_injLast.motion = h, g_injLast.motionState = st;
+            else if (h == g_injLast.motion)
+                g_injLast.motionState = st;
+        }
         if (toUav && d.texture.width == sw && d.texture.height == sh)
             output = true;
         else if (toSrv && renderSized && (before[i] & resource_usage::render_target) != 0 && InjColourFormat(d.texture.format))
@@ -415,10 +446,11 @@ bool InjCopyTarget(ComPtr<ID3D12Resource>& buf, uint64_t& bytes, D3D12_RESOURCE_
 }
 
 // URTI's list, on the colour (in the render target state)
-ID3D12CommandList* InjRecord(const InjMark& mark)
+ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* into = nullptr)
 {
     const uint32_t k = g_inj.next % kInjRing;
-    if (g_inj.fence->GetCompletedValue() < g_inj.allocDone[k])
+    // (into: recorded in the game's own list, which it executes itself; the ring of 8 is far ahead of the GPU)
+    if (!into && g_inj.fence->GetCompletedValue() < g_inj.allocDone[k])
     {
         g_injBusy++;
         return nullptr; // the GPU is three injections behind: none this time, never a wait
@@ -558,9 +590,11 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     vd.Format = f, vd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_inj.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     g_inj.device->CreateRenderTargetView(colour, &vd, rtv);
-    if (FAILED(g_inj.alloc[k]->Reset()) || FAILED(g_inj.list->Reset(g_inj.alloc[k].Get(), pso)))
+    if (!into && (FAILED(g_inj.alloc[k]->Reset()) || FAILED(g_inj.list->Reset(g_inj.alloc[k].Get(), pso))))
         return nullptr;
-    ID3D12GraphicsCommandList* l = g_inj.list.Get();
+    ID3D12GraphicsCommandList* l = into ? into : g_inj.list.Get();
+    if (into)
+        l->SetPipelineState(pso);
     const D3D12_VIEWPORT vp = { 0, 0, float(rd.Width), float(rd.Height), 0, 1 };
     const D3D12_RECT sc = { 0, 0, LONG(rd.Width), LONG(rd.Height) };
     if (!composite)
@@ -658,7 +692,8 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             }
             // 1b'. the world map: this frame's surfaces written into it (its exact camera)
             bool worldOk = false;
-            if (g_injWorld && depthOk && mark.hasCam && !g_inj.worldFailed && g_injUserOn.load(std::memory_order_relaxed))
+            // (not inside the game's list: its compute root signature, the upscaler's, would be replaced)
+            if (!into && g_injWorld && depthOk && mark.hasCam && !g_inj.worldFailed && g_injUserOn.load(std::memory_order_relaxed))
             {
                 if (!g_inj.world)
                 {
@@ -898,7 +933,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         }
         InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, mark.colourState);
     }
-    if (FAILED(l->Close()))
+    if (!into && FAILED(l->Close()))
         return nullptr;
     g_inj.next++;
     return l;
@@ -923,6 +958,12 @@ void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3
 {
     UINT at = count;
     InjMark mark;
+    // (URTI's device objects made on the first graphics queue: the injection inside the game's lists needs them too)
+    if (g_injMode == 2 && !g_inj.list && !g_inj.failed && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    {
+        std::lock_guard<std::mutex> gl(g_injGpuMutex);
+        InjCreate(queue);
+    }
     if (g_injMode && count)
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
@@ -960,6 +1001,7 @@ void STDMETHODCALLTYPE InjHookExecute(ID3D12CommandQueue* queue, UINT count, ID3
     g_inj.allocDone[(g_inj.next - 1) % kInjRing] = g_inj.fenceValue;
     g_injExecute(queue, count - at, lists + at);
     g_injDone++;
+    g_injBarrierPresent = g_injPresent.load();
 }
 
 void InjInitQueue(command_queue* queue)
@@ -1089,11 +1131,12 @@ void InjPresent(swapchain* swap)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
             "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu; "
-            "image from an earlier barrier %llu",
+            "image from an earlier barrier %llu; inside the game's list before its upscaler %llu (no recent image %llu, upscaler on a compute queue %llu)",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
             (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load(),
-            (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load(), (unsigned long long)g_injColourEarlier.load());
+            (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load(), (unsigned long long)g_injColourEarlier.load(),
+            (unsigned long long)g_injInList.load(), (unsigned long long)g_injInListNoColour.load(), (unsigned long long)g_injInListCompute.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
@@ -1239,6 +1282,87 @@ void InjOverlay(effect_runtime*)
         g_injIniSeen = {}, InjReadIni(false);
 }
 
+// the upscaler's pipelines: created from DLSS's, FSR's or XeSS's library (its frames in the call stack). Not frame generation's
+bool InjUpscalerModule(HMODULE m)
+{
+    static std::mutex mutex;
+    static std::unordered_map<HMODULE, bool> known;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = known.find(m); it != known.end())
+        return it->second;
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(m, path, MAX_PATH);
+    std::wstring name = path;
+    name = name.substr(name.find_last_of(L"\\/") + 1);
+    for (auto& ch : name)
+        ch = wchar_t(towlower(ch));
+    const bool up = (name == L"nvngx_dlss.dll" || name == L"nvngx_dlssd.dll" || name.find(L"fidelityfx_upscaler") != std::wstring::npos ||
+                     name.find(L"ffx_fsr") != std::wstring::npos || name == L"libxess.dll");
+    known[m] = up;
+    if (up)
+        Log("URTI inject: the upscaler's library %ls: its pipelines recognised", name.c_str());
+    return up;
+}
+
+void InjInitPipeline(device*, pipeline_layout, uint32_t, const pipeline_subobject*, pipeline pipe)
+{
+    if (!g_injMode || !pipe.handle)
+        return;
+    void* frames[48] = {};
+    const USHORT n = RtlCaptureStackBackTrace(1, 48, frames, nullptr);
+    for (USHORT i = 0; i < n; i++)
+    {
+        HMODULE m = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(frames[i]), &m) && m &&
+            InjUpscalerModule(m))
+        {
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            g_injUpscalerPsos.insert(pipe.handle);
+            return;
+        }
+    }
+}
+
+// the upscaler's first pipeline bound in a present: URTI's composite recorded right there, into the game's list, then the upscaler's
+// pipeline bound again. Only when the barrier shape found nothing lately (the games where it works keep it)
+void InjBindPipeline(command_list* cmd, pipeline_stage, pipeline pipe)
+{
+    if (g_injMode != 2 || g_engine.load(std::memory_order_relaxed) != Engine::unreal || !pipe.handle)
+        return;
+    const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
+    InjMark mark;
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        if (!g_injUpscalerPsos.count(pipe.handle) || g_injInListPresent == present || present < g_injBarrierPresent + 120)
+            return;
+        g_injInListPresent = present;
+        if (!g_injLast.colour || present > g_injLast.colourPresent + 1)
+        {
+            g_injInListNoColour++;
+            return;
+        }
+        mark.colour = g_injLast.colour, mark.colourState = g_injLast.colourState;
+        mark.depth = g_injLast.depth, mark.depthState = g_injLast.depthState;
+        mark.motion = g_injLast.motion, mark.motionState = g_injLast.motionState;
+    }
+    ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    {
+        g_injInListCompute++; // (an upscaler on a compute queue: a draw cannot go there)
+        return;
+    }
+    mark.hasCam = UeCurrentView(mark.cam);
+    std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+    if (!g_inj.list)
+        return;
+    if (InjRecord(mark, l))
+    {
+        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(pipe.handle));
+        if (g_injInList.fetch_add(1) == 0)
+            Log("URTI inject: composite recorded inside the game's list, just before its upscaler (its barriers did not show the image)");
+    }
+}
+
 void InjRegister()
 {
     InjReadIni(true);
@@ -1247,6 +1371,8 @@ void InjRegister()
     reshade::register_event<reshade::addon_event::barrier>(InjBarrier);
     reshade::register_event<reshade::addon_event::reset_command_list>(InjReset);
     reshade::register_event<reshade::addon_event::init_command_queue>(InjInitQueue);
+    reshade::register_event<reshade::addon_event::init_pipeline>(InjInitPipeline);
+    reshade::register_event<reshade::addon_event::bind_pipeline>(InjBindPipeline);
     reshade::register_overlay("URTI", InjOverlay);
     Log("URTI inject: %s before the game's upscaler (motion vector scale %.3g, %.3g)", g_injMode == 1 ? "test (left half tinted red)" : "URTI's composite", g_injMvScale[0], g_injMvScale[1]);
 }
