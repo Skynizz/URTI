@@ -143,6 +143,9 @@ struct InjListState
 std::mutex g_injStatesMutex;
 std::unordered_map<uint64_t, std::unique_ptr<InjListState>> g_injStates; // (never erased: a list's object is reused after each reset)
 std::atomic<uint64_t> g_injStateUnknown{ 0 };
+// frames whose upscaler input was finished in one barrier and its output made writable in a later one of the same list (no barrier with both:
+// Stellar Blade, one real frame in four, the effect came and went): URTI recorded inside that list, at the output's barrier
+std::atomic<uint64_t> g_injSplit{ 0 };
 std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 }, g_injColourEarlier{ 0 };
 // adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
 // 0 measured, 1 the game's, 2 URTI's own)
@@ -338,10 +341,22 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     {
         const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
         InjMark lone;
-        bool go = false;
+        bool go = false, split = false;
         {
             std::lock_guard<std::mutex> lock(g_injMutex);
-            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
+            // the upscaler's input finished earlier in this same list (and still the last one finished), this list not marked for the barrier
+            // shape: URTI goes inside it here, the input drawn by now
+            const auto seen = g_injSeen.find(cmd->get_native());
+            if (g_injInListPresent != present && seen != g_injSeen.end() && seen->second.colour && seen->second.colour == g_injLast.colour &&
+                !g_injMarks.count(cmd->get_native()))
+            {
+                lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState;
+                lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
+                lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
+                go = split = true;
+                g_injInListPresent = present;
+            }
+            else if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
             {
                 if (g_injLast.writtenDrawn && present <= g_injLast.writtenDrawnPresent + 1)
                     lone.colour = g_injLast.writtenDrawn, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
@@ -381,6 +396,8 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                 InjRestore(cmd, l, *st);
                 if (mark)
                     Log("URTI inject: recording inside the game's list ends");
+                if (done && split && g_injSplit.fetch_add(1) == 0)
+                    Log("URTI inject: a frame whose upscaler input and output are made ready in two barriers of one list: composite recorded inside that list");
                 if (done && g_injInList.fetch_add(1) == 0)
                     Log("URTI inject: composite recorded inside the game's list, where its upscaler's output is made writable alone; the game's state put back after it");
             }
@@ -424,9 +441,10 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
 }
 
 // the game's state followed only while the injection inside its lists is in use
+// (always: a frame whose upscaler input and output are made ready in two barriers of one list takes URTI inside that list, in any game)
 bool InjTracking()
 {
-    return g_injMode == 2 && g_injPresent.load(std::memory_order_relaxed) >= g_injBarrierPresent + 120;
+    return g_injMode == 2;
 }
 
 InjListState* InjStateFor(command_list* cmd)
@@ -1491,6 +1509,59 @@ bool InjReshadeKey(int vk, int mods)
     return false;
 }
 
+// ImGui's key -> Windows' virtual key (0: not one URTI takes). While its menu is open ReShade keeps the keyboard from the game, and
+// GetAsyncKeyState answers nothing then: the key chosen in the menu is read from ImGui, which ReShade feeds
+int InjVkOf(int k)
+{
+    if (k >= ImGuiKey_0 && k <= ImGuiKey_9)
+        return '0' + (k - ImGuiKey_0);
+    if (k >= ImGuiKey_A && k <= ImGuiKey_Z)
+        return 'A' + (k - ImGuiKey_A);
+    if (k >= ImGuiKey_F1 && k <= ImGuiKey_F24)
+        return VK_F1 + (k - ImGuiKey_F1);
+    if (k >= ImGuiKey_Keypad0 && k <= ImGuiKey_Keypad9)
+        return VK_NUMPAD0 + (k - ImGuiKey_Keypad0);
+    switch (k)
+    {
+    case ImGuiKey_Tab: return VK_TAB;
+    case ImGuiKey_LeftArrow: return VK_LEFT;
+    case ImGuiKey_RightArrow: return VK_RIGHT;
+    case ImGuiKey_UpArrow: return VK_UP;
+    case ImGuiKey_DownArrow: return VK_DOWN;
+    case ImGuiKey_PageUp: return VK_PRIOR;
+    case ImGuiKey_PageDown: return VK_NEXT;
+    case ImGuiKey_Home: return VK_HOME;
+    case ImGuiKey_End: return VK_END;
+    case ImGuiKey_Insert: return VK_INSERT;
+    case ImGuiKey_Delete: return VK_DELETE;
+    case ImGuiKey_Backspace: return VK_BACK;
+    case ImGuiKey_Space: return VK_SPACE;
+    case ImGuiKey_Enter: return VK_RETURN;
+    case ImGuiKey_Escape: return VK_ESCAPE;
+    case ImGuiKey_Menu: return VK_APPS;
+    case ImGuiKey_Apostrophe: return VK_OEM_7;
+    case ImGuiKey_Comma: return VK_OEM_COMMA;
+    case ImGuiKey_Minus: return VK_OEM_MINUS;
+    case ImGuiKey_Period: return VK_OEM_PERIOD;
+    case ImGuiKey_Slash: return VK_OEM_2;
+    case ImGuiKey_Semicolon: return VK_OEM_1;
+    case ImGuiKey_Equal: return VK_OEM_PLUS;
+    case ImGuiKey_LeftBracket: return VK_OEM_4;
+    case ImGuiKey_Backslash: return VK_OEM_5;
+    case ImGuiKey_RightBracket: return VK_OEM_6;
+    case ImGuiKey_GraveAccent: return VK_OEM_3;
+    case ImGuiKey_ScrollLock: return VK_SCROLL;
+    case ImGuiKey_Pause: return VK_PAUSE;
+    case ImGuiKey_KeypadDecimal: return VK_DECIMAL;
+    case ImGuiKey_KeypadDivide: return VK_DIVIDE;
+    case ImGuiKey_KeypadMultiply: return VK_MULTIPLY;
+    case ImGuiKey_KeypadSubtract: return VK_SUBTRACT;
+    case ImGuiKey_KeypadAdd: return VK_ADD;
+    case ImGuiKey_Oem102: return VK_OEM_102;
+    default: return 0;
+    }
+}
+
 void InjKeys()
 {
     static bool was[kInjBinds] = {};
@@ -1637,6 +1708,19 @@ void InjPresent(swapchain* swap)
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
+    // per present: B the barrier shape (URTI's list before the game's), L inside the game's list, . nothing (64 kept, logged with the counts)
+    {
+        static uint64_t lastDone = 0, lastInList = 0;
+        static char seq[65] = {};
+        static uint32_t at = 0;
+        const uint64_t done = g_injDone.load(), inList = g_injInList.load();
+        const char c = done > lastDone ? (inList > lastInList ? '2' : 'B') : (inList > lastInList ? 'L' : '.');
+        lastDone = done, lastInList = inList;
+        std::memmove(seq, seq + 1, 63), seq[63] = c, seq[64] = 0;
+        if (++at >= 64 && p % 600 == 0)
+            Log("URTI inject: last 64 presents (B before the game's list, L inside it, . nothing): %s; frames with input and output in two barriers %llu", seq,
+                (unsigned long long)g_injSplit.load());
+    }
     if (p % 600 == 0)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
@@ -1728,42 +1812,36 @@ void InjOverlay(effect_runtime*)
     if (ImGui::CollapsingHeader("Keys"))
     {
         // a key chosen: the button clicked, then the key pressed (with Ctrl, Shift or Alt if wanted); Escape cancels, Backspace removes it
-        static bool prev[256] = {};
+        static bool refused = false;
         for (int i = 0; i < kInjBinds; i++)
         {
             InjBind& b = g_injBinds[i];
             ImGui::PushID(i);
             const std::string label = g_injCapture == i ? "press a key... (Esc: cancel, Backspace: none)" : InjKeyName(b.vk, b.mods);
             if (ImGui::Button(label.c_str(), ImVec2(280, 0)) && g_injCapture < 0)
-            {
-                g_injCapture = i;
-                for (int vk = 0; vk < 256; vk++)
-                    prev[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
-            }
+                g_injCapture = i, refused = false;
             ImGui::SameLine();
             ImGui::TextUnformatted(b.name);
             ImGui::PopID();
         }
-        static bool refused = false;
         if (refused)
             ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "That key is ReShade's own: choose another.");
         if (g_injCapture >= 0)
-            for (int vk = 8; vk < 255; vk++)
+            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k++)
             {
-                const bool modifier = vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN;
-                const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-                const bool pressed = down && !prev[vk] && !modifier;
-                prev[vk] = down;
-                if (!pressed)
+                const int vk = InjVkOf(k);
+                if (!vk || !ImGui::IsKeyPressed(ImGuiKey(k), false))
                     continue;
+                const ImGuiIO& io = ImGui::GetIO();
+                const int mods = (io.KeyCtrl ? 1 : 0) | (io.KeyShift ? 2 : 0) | (io.KeyAlt ? 4 : 0);
                 InjBind& b = g_injBinds[g_injCapture];
-                refused = vk != VK_ESCAPE && vk != VK_BACK && InjReshadeKey(vk, InjMods());
+                refused = vk != VK_ESCAPE && vk != VK_BACK && InjReshadeKey(vk, mods);
                 if (refused)
-                    continue; // (still waiting for another key)
+                    break; // (still waiting for another key)
                 if (vk == VK_BACK)
                     b.vk = 0, b.mods = 0;
                 else if (vk != VK_ESCAPE)
-                    b.vk = vk, b.mods = InjMods();
+                    b.vk = vk, b.mods = mods;
                 Log("URTI inject: key for %s: %s", b.name, InjKeyName(b.vk, b.mods).c_str());
                 g_injCapture = -1;
                 InjSaveIni();
