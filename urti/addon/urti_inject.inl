@@ -108,6 +108,10 @@ struct InjLast
     // by the pass laying its translucency over the scene, read by DLSS in that state
     uint64_t written = 0;
     uint32_t writtenPresent = 0;
+    // the same, drawn first as a render target (Clair Obscur's upscaler input: drawn, then the translucency laid over it by a compute pass).
+    // Preferred: an image only ever written by compute passes is some other one of the game's
+    uint64_t writtenDrawn = 0;
+    uint32_t writtenDrawnPresent = 0;
 } g_injLast;
 uint32_t g_injInListPresent = ~0u, g_injBarrierPresent = 0;
 std::atomic<uint64_t> g_injInList{ 0 }, g_injInListNoColour{ 0 }, g_injInListCompute{ 0 };
@@ -181,6 +185,10 @@ struct InjGpu
     ComPtr<ID3D12RootSignature> rs, rsComposite;
     std::map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> pso, psoComposite;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    // URTI's own image to draw into when the game's cannot be (made for compute passes only), copied back after
+    ComPtr<ID3D12Resource> drawTarget;
+    D3D12_RESOURCE_DESC drawTargetDesc = {};
+    D3D12_RESOURCE_STATES drawTargetState = D3D12_RESOURCE_STATE_COPY_DEST;
     ComPtr<ID3D12CommandAllocator> alloc[kInjRing];
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
@@ -274,9 +282,18 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             else if (h == g_injLast.depth)
                 g_injLast.depthState = st;
             if (toUav && InjColourFormat(d.texture.format))
+            {
                 g_injLast.written = h, g_injLast.writtenPresent = g_injPresent.load(std::memory_order_relaxed);
-            else if (h == g_injLast.written)
-                g_injLast.written = 0;
+                if ((before[i] & resource_usage::render_target) != 0)
+                    g_injLast.writtenDrawn = h, g_injLast.writtenDrawnPresent = g_injLast.writtenPresent;
+            }
+            else
+            {
+                if (h == g_injLast.written)
+                    g_injLast.written = 0;
+                if (h == g_injLast.writtenDrawn)
+                    g_injLast.writtenDrawn = 0;
+            }
             if (toSrv && d.texture.format == format::r16g16_float)
                 g_injLast.motion = h, g_injLast.motionState = st;
             else if (h == g_injLast.motion)
@@ -326,7 +343,9 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             std::lock_guard<std::mutex> lock(g_injMutex);
             if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
             {
-                if (g_injLast.written && present <= g_injLast.writtenPresent + 1)
+                if (g_injLast.writtenDrawn && present <= g_injLast.writtenDrawnPresent + 1)
+                    lone.colour = g_injLast.writtenDrawn, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
+                else if (g_injLast.written && present <= g_injLast.writtenPresent + 1)
                     lone.colour = g_injLast.written, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
                 else if (g_injLast.colour && present <= g_injLast.colourPresent + 1)
                     lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState, go = true;
@@ -894,10 +913,35 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
     }
     const float unit = g_engine.load() == Engine::unreal ? 0.01f : 1.0f;
     const bool camOk = cam.p00 > 0 && cam.b > 0;
+    // an image the game made for compute passes only (no render target flag: Clair Obscur): URTI draws into its own image of the same kind,
+    // filled from the game's first and copied back into it after (a view of a render target on it took the device down, 2026-12-01)
+    const bool drawable = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+    if (!drawable)
+    {
+        if (!composite)
+            return nullptr;
+        if (!g_inj.drawTarget || g_inj.drawTargetDesc.Width != rd.Width || g_inj.drawTargetDesc.Height != rd.Height || g_inj.drawTargetDesc.Format != rd.Format ||
+            g_inj.drawTargetDesc.MipLevels != rd.MipLevels)
+        {
+            D3D12_RESOURCE_DESC td = rd;
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, td.Alignment = 0;
+            D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+            g_inj.drawTarget = nullptr;
+            if (FAILED(g_inj.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_inj.drawTarget))))
+            {
+                Log("URTI inject: no image of URTI's own to draw into (%llux%u format %d)", (unsigned long long)rd.Width, rd.Height, int(rd.Format));
+                return nullptr;
+            }
+            g_inj.drawTargetDesc = rd, g_inj.drawTargetState = D3D12_RESOURCE_STATE_COPY_DEST;
+            Log("URTI inject: the game's image cannot be drawn into (compute passes only): URTI draws into its own %llux%u and copies it back",
+                (unsigned long long)rd.Width, rd.Height);
+        }
+    }
+    ID3D12Resource* target = drawable ? colour : g_inj.drawTarget.Get();
     D3D12_RENDER_TARGET_VIEW_DESC vd = {};
     vd.Format = f, vd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_inj.rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    g_inj.device->CreateRenderTargetView(colour, &vd, rtv);
+    g_inj.device->CreateRenderTargetView(target, &vd, rtv);
     if (!into && (FAILED(g_inj.alloc[k]->Reset()) || FAILED(g_inj.list->Reset(g_inj.alloc[k].Get(), pso))))
         return nullptr;
     ID3D12GraphicsCommandList* l = into ? into : g_inj.list.Get();
@@ -917,7 +961,16 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
     }
     else
     {
-        InjTransition(l, colour, mark.colourState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (drawable)
+            InjTransition(l, colour, mark.colourState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        else
+        {
+            // the game's image into URTI's own (alpha included: the composite writes colour only)
+            InjTransition(l, colour, mark.colourState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            InjTransition(l, target, g_inj.drawTargetState, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyResource(target, colour);
+            InjTransition(l, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
         // 1. copies: this frame's colour (the source of the next frame's reflections, and this pass's input) and the motion vectors
         if (g_inj.colourW != rd.Width || g_inj.colourH != rd.Height)
             g_inj.prevValid = false, g_inj.colourW = uint32_t(rd.Width), g_inj.colourH = rd.Height;
@@ -945,12 +998,12 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
         if (copies)
         {
             InjTransition(l, g_inj.colour[cur].Get(), g_inj.colourState[cur], D3D12_RESOURCE_STATE_COPY_DEST);
-            InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            InjTransition(l, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
             D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
             dst.pResource = g_inj.colour[cur].Get(), dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, dst.PlacedFootprint = cfp;
-            src.pResource = colour, src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src.SubresourceIndex = 0;
+            src.pResource = target, src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src.SubresourceIndex = 0;
             l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-            InjTransition(l, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            InjTransition(l, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             InjTransition(l, g_inj.colour[cur].Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
             g_inj.colourState[cur] = read;
@@ -1239,7 +1292,17 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
                 g_inj.histCur ^= 1;
             g_inj.prevValid = true, g_inj.cur ^= 1;
         }
-        InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, mark.colourState);
+        if (drawable)
+            InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, mark.colourState);
+        else
+        {
+            // URTI's image back into the game's
+            InjTransition(l, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            InjTransition(l, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyResource(colour, target);
+            InjTransition(l, colour, D3D12_RESOURCE_STATE_COPY_DEST, mark.colourState);
+            g_inj.drawTargetState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
     }
     if (!into && FAILED(l->Close()))
         return nullptr;
