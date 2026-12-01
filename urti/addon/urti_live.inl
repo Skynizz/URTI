@@ -606,7 +606,7 @@ void LiveSaveCalibration()
         return;
     if (FILE* f = std::fopen((g_dir + "\\urti_calib.ini").c_str(), "w"))
     {
-        std::fprintf(f, "; URTI calibration for this game (read back at launch; F6 redoes it)\n");
+        std::fprintf(f, "; URTI calibration for this game (read back at launch; Ctrl+F6 redoes it)\n");
         std::fprintf(f, "depth_a=%.9g\ndepth_b=%.9g\nsun_sign=%d\nsun_map=%ux%u:%u\nmotion=%u\nmotion_target=%u\nmotion_source=%s\n", live.A, live.B,
                      live.sunSign > 0 ? 1 : -1, live.sunMapWidth, live.sunMapHeight, live.sunMapFormat, live.mvSynthetic ? 255u : live.mvConvention,
                      live.mvCandidate, live.mvSynthetic ? "camera" : "game");
@@ -5703,7 +5703,7 @@ void OnReshadePresent(effect_runtime* runtime)
     if (!OurDevice(runtime->get_device()))
         return;
     // inject=1: the effect is applied inside the game's frame, outside ReShade's effects: it follows the same switches (effects on, the URTI
-    // technique ticked, the "URTI" box and F7)
+    // technique ticked, the "URTI" box and Ctrl+F7)
     if (g_injMode == 2)
     {
         const effect_technique technique = runtime->find_technique("urti.fx", "URTI");

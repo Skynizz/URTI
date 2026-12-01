@@ -2316,6 +2316,7 @@ void Analyse(const std::vector<float>& depth, uint32_t width, uint32_t height, c
         valid ? 100.0 * covered / valid : 0.0, (unsigned long long)covered, (unsigned long long)valid, (unsigned long long)extra, valid ? error / valid : 0.0);
 }
 
+bool UrtiKey(int vk);
 #include "urti_passes.inl"
 #include "urti_live.inl"
 
@@ -2529,6 +2530,21 @@ LONG CALLBACK UrtiCrashHandler(EXCEPTION_POINTERS* e)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+
+// URTI's keys: Ctrl + the key, at the moment it goes down, while the game's window has the focus. A bare F key toggled URTI up to 30 times a
+// minute in Stellar Blade (a controller button sent as F7: the effects vanished and came back while playing, 2026-12-01)
+bool UrtiKey(int vk)
+{
+    static bool down[256] = {};
+    const bool now = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool was = down[vk & 255];
+    down[vk & 255] = now;
+    if (!now || was || !(GetAsyncKeyState(VK_CONTROL) & 0x8000))
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
 void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, uint32_t, const rect*)
 {
     UrtiStallTimer stallTimer("present");
@@ -2546,7 +2562,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
             g.device = reinterpret_cast<ID3D12Device*>(1); // never retry
             return;
         }
-        Log("URTI: presenting device chosen; %zu captures planned; F9: capture", g_captureFrames.size());
+        Log("URTI: presenting device chosen; %zu captures planned; Ctrl+F9: capture", g_captureFrames.size());
     }
     if (!OurDevice(dev) || !g.list)
         return;
@@ -2602,7 +2618,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
             sum = 0, count = 0;
         }
     }
-    if (GetAsyncKeyState(VK_F7) & 1)
+    if (UrtiKey(VK_F7))
     {
         live.enabled = !live.enabled;
         Log("URTI: live RT effects %s", live.enabled ? "on" : "off");
@@ -2726,22 +2742,22 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
             for (auto it = g_gbufferSets.begin(); it != g_gbufferSets.end();)
                 it = it->second.draws ? (it->second.draws = 0, ++it) : g_gbufferSets.erase(it); // no longer drawn into: resources may be destroyed
     }
-    if (GetAsyncKeyState(VK_F6) & 1)
+    if (UrtiKey(VK_F6))
         live.forceCalibration = true;
-    if (GetAsyncKeyState(VK_F5) & 1)
+    if (UrtiKey(VK_F5))
         live.toggleSplit = true;
     // F4: full-screen before / after, instant (only laying the effect on the image is skipped, the computation goes on)
-    if (GetAsyncKeyState(VK_F4) & 1)
+    if (UrtiKey(VK_F4))
     {
         live.showGameOnly = !live.showGameOnly;
-        Log("URTI live: F4, %s", live.showGameOnly ? "the game's image alone (before)" : "image with URTI (after)");
+        Log("URTI live: Ctrl+F4, %s", live.showGameOnly ? "the game's image alone (before)" : "image with URTI (after)");
     }
     if (const std::string f5 = g_dir + "\\urti_f5"; g.frame % 30 == 0 && GetFileAttributesA(f5.c_str()) != INVALID_FILE_ATTRIBUTES)
         DeleteFileA(f5.c_str()), live.toggleSplit = true; // F5 through a file (automated tests)
     // burst (F8 key, or trigger file urti_burst): 30 consecutive frames, each without and with URTI
     // (urti_burst_N\before_i.ppm, after_i.ppm), to measure in game what URTI adds as shimmer
     // (tools/analyse/burst_noise.py)
-    const bool burstKey = (GetAsyncKeyState(VK_F8) & 1) != 0;
+    const bool burstKey = UrtiKey(VK_F8);
     if (const std::string burst = g_dir + "\\urti_burst"; live.burst == 0 &&
         (burstKey || (g.frame % 30 == 0 && GetFileAttributesA(burst.c_str()) != INVALID_FILE_ATTRIBUTES)))
     {
@@ -2792,10 +2808,10 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
 
     if (g.phase == Phase::Idle)
         PassPresent(q);
-    if ((GetAsyncKeyState(VK_F9) & 1) && g.phase == Phase::Idle)
+    if (UrtiKey(VK_F9) && g.phase == Phase::Idle)
     {
         g.nextCapture = g.frame + 1;
-        Log("URTI: F9, capture of frame %llu", (unsigned long long)g.nextCapture);
+        Log("URTI: Ctrl+F9, capture of frame %llu", (unsigned long long)g.nextCapture);
     }
     // keyboard-free trigger (automated tests): file urti_capture_now next to the add-on
     if (g.frame % 30 == 0 && g.phase == Phase::Idle)

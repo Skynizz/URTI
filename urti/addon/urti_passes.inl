@@ -287,7 +287,7 @@ bool PassSave(ID3D12CommandQueue* queue, ID3D12Resource* res, D3D12_RESOURCE_STA
 void PassPresent(ID3D12CommandQueue* queue)
 {
     const std::string trigger = g_dir + "\\urti_passes";
-    if (g_pass.state == 0 && ((GetAsyncKeyState(VK_F8) & 1) || (g.frame % 30 == 0 && GetFileAttributesA(trigger.c_str()) != INVALID_FILE_ATTRIBUTES)))
+    if (g_pass.state == 0 && (UrtiKey(VK_F8) || (g.frame % 30 == 0 && GetFileAttributesA(trigger.c_str()) != INVALID_FILE_ATTRIBUTES)))
     {
         DeleteFileA(trigger.c_str());
         std::lock_guard<std::mutex> lock(g_mutex);

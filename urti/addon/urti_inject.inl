@@ -62,7 +62,7 @@ bool g_injFrameCam = false;                   // inject_frame_cam=1: the frame's
 float g_injWorldDist = 150.0f;                // inject_world_dist=: surfaces written up to this distance (m)
 std::atomic<uint64_t> g_injWorldUpdates{ 0 };
 bool g_injOff = false;                        // inject_off=1: URTI's composite skipped (copies go on): before / after comparison
-// the player's switch: ReShade's effects on, the URTI technique ticked, the "URTI" box of its menu (F7 too); set by urti_live.inl
+// the player's switch: ReShade's effects on, the URTI technique ticked, the "URTI" box of its menu (Ctrl+F7 too); set by urti_live.inl
 std::atomic<bool> g_injUserOn{ true };
 // present of the injection before this one: URTI's computation is used only if published since (that is, the previous game frame's).
 // After a pause (Alt+Tab, loading) the computation can fall one frame behind: brought back by one frame of motion only, its mask
@@ -111,14 +111,34 @@ struct InjLast
 } g_injLast;
 uint32_t g_injInListPresent = ~0u, g_injBarrierPresent = 0;
 std::atomic<uint64_t> g_injInList{ 0 }, g_injInListNoColour{ 0 }, g_injInListCompute{ 0 };
-// an upscaler's output just made writable alone (Clair Obscur): that list is armed, and URTI's composite recorded at the first pipeline the
-// upscaler's library binds in it (found in the call stack), that pipeline bound again after. Never at the barrier itself: Unreal keeps its
-// bound pipeline in mind, its next pass ran with URTI's and the GPU went down (2026-12-01); the upscaler sets all its own state, and Unreal
-// binds its own again after the upscaler
-std::atomic<uint64_t> g_injArmedList{ 0 };
-InjMark g_injArmedMark;
-uint32_t g_injArmedPresent = 0, g_injArmedBinds = 0;
-std::atomic<uint64_t> g_injArmed{ 0 }, g_injArmMissed{ 0 };
+// the game's state in each of its lists (pipeline, graphics root signature and arguments, targets, viewports, scissors, topology): put back
+// exactly after URTI records inside a game's list. Recorded at a barrier without it, Unreal's next pass ran with URTI's pipeline (Clair
+// Obscur: Streamline, which follows the list's state to restore it after DLSS, restored URTI's; the GPU went down, 2026-12-01). Tracked only
+// while the injection inside the game's lists is in use (the barrier shape found nothing for 120 presents), from a list's reset
+struct InjRootArg
+{
+    uint8_t kind = 0; // 0 none, 1 constants, 2 a root descriptor, 3 a descriptor table
+    descriptor_type type = descriptor_type::sampler;
+    uint64_t mask = 0;
+    uint8_t desc[24] = {};
+    uint64_t table = 0;
+    std::vector<uint32_t> consts;
+};
+struct InjListState
+{
+    bool valid = false;
+    uint64_t pso = 0, gfxLayout = 0;
+    InjRootArg args[64];
+    bool rtSet = false;
+    uint32_t rtCount = 0;
+    resource_view rtv[8] = {}, dsv = { 0 };
+    uint32_t vpCount = 0, scCount = 0, topology = 0;
+    viewport vp[16] = {};
+    rect sc[16] = {};
+};
+std::mutex g_injStatesMutex;
+std::unordered_map<uint64_t, std::unique_ptr<InjListState>> g_injStates; // (never erased: a list's object is reused after each reset)
+std::atomic<uint64_t> g_injStateUnknown{ 0 };
 std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 }, g_injColourEarlier{ 0 };
 // adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
 // 0 measured, 1 the game's, 2 URTI's own)
@@ -210,6 +230,8 @@ D3D12_RESOURCE_STATES InjState(resource_usage u)
 }
 
 ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* into = nullptr);
+InjListState* InjStateFor(command_list* cmd);
+void InjRestore(command_list* cmd, ID3D12GraphicsCommandList* l, const InjListState& s);
 
 void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const resource_usage* before, const resource_usage* after)
 {
@@ -292,9 +314,9 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     if (output && !mark.colour && looseColour)
         mark.colour = looseColour, mark.colourState = looseState, g_injColourEarlier++;
     // an upscaler's output made writable alone, nothing render-sized with it (Clair Obscur: DLSS's inputs were made ready long before):
-    // this list armed, URTI's composite to be recorded in it at the upscaler's own first pipeline, over the last render-sized image a compute
-    // pass wrote (or else the last one finished as a render target). Only when the barrier shape found nothing lately; given up after 600
-    // arms without the upscaler found
+    // URTI's composite recorded here, in the game's list, over the last render-sized image a compute pass wrote (or else the last one
+    // finished as a render target), then the game's own state put back. Only when the barrier shape found nothing lately, and in a list
+    // whose state was followed from its reset (DLSS's own commands are not seen: Streamline records them under ReShade)
     if (output && outputColour && !mark.colour && !looseColour && g_injMode == 2)
     {
         const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
@@ -302,7 +324,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         bool go = false;
         {
             std::lock_guard<std::mutex> lock(g_injMutex);
-            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120 && (g_injArmMissed.load() < 600 || g_injInList.load()))
+            if (g_injInListPresent != present && present >= g_injBarrierPresent + 120)
             {
                 if (g_injLast.written && present <= g_injLast.writtenPresent + 1)
                     lone.colour = g_injLast.written, lone.colourState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, go = true;
@@ -321,14 +343,18 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
         if (go && l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
         {
-            lone.hasCam = UeCurrentView(lone.cam);
-            std::lock_guard<std::mutex> lock(g_injMutex);
-            if (g_injArmedList.load())
-                g_injArmMissed++; // (the previous arm never met the upscaler)
-            g_injArmedMark = lone, g_injArmedPresent = present, g_injArmedBinds = 0;
-            g_injArmedList.store(cmd->get_native());
-            if (g_injArmed.fetch_add(1) == 0)
-                Log("URTI inject: an upscaler's output made writable alone: its list armed, URTI's composite to go at the upscaler's own first pipeline there");
+            InjListState* st = InjStateFor(cmd);
+            if (!st->valid)
+                g_injStateUnknown++;
+            else
+            {
+                lone.hasCam = UeCurrentView(lone.cam);
+                std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
+                const bool done = g_inj.list && InjRecord(lone, l);
+                InjRestore(cmd, l, *st);
+                if (done && g_injInList.fetch_add(1) == 0)
+                    Log("URTI inject: composite recorded inside the game's list, where its upscaler's output is made writable alone; the game's state put back after it");
+            }
         }
         return;
     }
@@ -368,13 +394,225 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     g_injMarked++;
 }
 
+// the game's state followed only while the injection inside its lists is in use
+bool InjTracking()
+{
+    return g_injMode == 2 && g_injPresent.load(std::memory_order_relaxed) >= g_injBarrierPresent + 120;
+}
+
+InjListState* InjStateFor(command_list* cmd)
+{
+    thread_local uint64_t lastList = 0;
+    thread_local InjListState* lastState = nullptr;
+    const uint64_t n = cmd->get_native();
+    if (n == lastList && lastState)
+        return lastState;
+    std::lock_guard<std::mutex> lock(g_injStatesMutex);
+    auto& p = g_injStates[n];
+    if (!p)
+        p = std::make_unique<InjListState>();
+    lastList = n, lastState = p.get();
+    return lastState;
+}
+
+InjListState* InjTracked(command_list* cmd)
+{
+    if (!InjTracking())
+        return nullptr;
+    InjListState* st = InjStateFor(cmd);
+    return st->valid ? st : nullptr;
+}
+
 void InjReset(command_list* cmd)
 {
     if (!g_injMode)
         return;
-    std::lock_guard<std::mutex> lock(g_injMutex);
-    g_injMarks.erase(cmd->get_native());
-    g_injSeen.erase(cmd->get_native());
+    {
+        std::lock_guard<std::mutex> lock(g_injMutex);
+        g_injMarks.erase(cmd->get_native());
+        g_injSeen.erase(cmd->get_native());
+    }
+    if (InjTracking())
+    {
+        InjListState* st = InjStateFor(cmd);
+        st->pso = st->gfxLayout = 0;
+        for (auto& a : st->args)
+            a.kind = 0, a.mask = 0;
+        st->rtSet = false, st->rtCount = 0, st->vpCount = st->scCount = st->topology = 0;
+        st->valid = true;
+    }
+    else if (g_injMode == 2)
+    {
+        std::lock_guard<std::mutex> lock(g_injStatesMutex);
+        if (const auto it = g_injStates.find(cmd->get_native()); it != g_injStates.end())
+            it->second->valid = false;
+    }
+}
+
+void InjStatePipeline(command_list* cmd, pipeline pipe)
+{
+    if (InjListState* st = InjTracked(cmd))
+        st->pso = pipe.handle;
+}
+
+// a graphics root argument: a new root signature drops the others (the game sets them again)
+InjRootArg* InjGfxArg(command_list* cmd, shader_stage stages, pipeline_layout layout, uint32_t param)
+{
+    if ((stages & shader_stage::all_graphics) == 0 || param >= 64)
+        return nullptr;
+    InjListState* st = InjTracked(cmd);
+    if (!st)
+        return nullptr;
+    if (st->gfxLayout != layout.handle)
+    {
+        for (auto& a : st->args)
+            a.kind = 0, a.mask = 0;
+        st->gfxLayout = layout.handle;
+    }
+    return &st->args[param];
+}
+
+void InjStateConstants(command_list* cmd, shader_stage stages, pipeline_layout layout, uint32_t param, uint32_t first, uint32_t count, const void* values)
+{
+    InjRootArg* a = InjGfxArg(cmd, stages, layout, param);
+    if (!a || first + count > 64 || !values)
+        return;
+    if (a->kind != 1)
+        a->mask = 0;
+    a->kind = 1;
+    if (a->consts.size() < 64)
+        a->consts.resize(64);
+    std::memcpy(a->consts.data() + first, values, count * 4);
+    for (uint32_t i = first; i < first + count; i++)
+        a->mask |= 1ull << i;
+}
+
+void InjStateDescriptors(command_list* cmd, shader_stage stages, pipeline_layout layout, uint32_t param, const descriptor_table_update& u)
+{
+    InjRootArg* a = InjGfxArg(cmd, stages, layout, param);
+    if (!a)
+        return;
+    if (u.count != 1 || !u.descriptors)
+    {
+        a->kind = 0; // (not a root descriptor: not put back)
+        return;
+    }
+    // (Direct3D 12's root descriptors come as a buffer range; anything else is not a root descriptor)
+    const bool buf = u.type == descriptor_type::constant_buffer || u.type == descriptor_type::buffer_shader_resource_view || u.type == descriptor_type::buffer_unordered_access_view;
+    if (!buf)
+    {
+        a->kind = 0;
+        return;
+    }
+    a->kind = 2, a->type = u.type;
+    std::memcpy(a->desc, u.descriptors, sizeof(buffer_range));
+}
+
+void InjStateTables(command_list* cmd, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count, const descriptor_table* tables, uint32_t, const uint32_t*)
+{
+    for (uint32_t i = 0; i < count && tables; i++)
+        if (InjRootArg* a = InjGfxArg(cmd, stages, layout, first + i))
+            a->kind = 3, a->table = tables[i].handle;
+}
+
+void InjStateTargets(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
+{
+    if (InjListState* st = InjTracked(cmd))
+    {
+        st->rtSet = true, st->rtCount = std::min<uint32_t>(count, 8), st->dsv = dsv;
+        for (uint32_t i = 0; i < st->rtCount; i++)
+            st->rtv[i] = rtvs ? rtvs[i] : resource_view{ 0 };
+    }
+}
+
+void InjStateViewports(command_list* cmd, uint32_t first, uint32_t count, const viewport* v)
+{
+    if (InjListState* st = InjTracked(cmd); st && first == 0 && v)
+    {
+        st->vpCount = std::min<uint32_t>(count, 16);
+        std::memcpy(st->vp, v, st->vpCount * sizeof(viewport));
+    }
+}
+
+void InjStateScissors(command_list* cmd, uint32_t first, uint32_t count, const rect* r)
+{
+    if (InjListState* st = InjTracked(cmd); st && first == 0 && r)
+    {
+        st->scCount = std::min<uint32_t>(count, 16);
+        std::memcpy(st->sc, r, st->scCount * sizeof(rect));
+    }
+}
+
+void InjStateDynamic(command_list* cmd, uint32_t count, const dynamic_state* states, const uint32_t* values)
+{
+    if (InjListState* st = InjTracked(cmd))
+        for (uint32_t i = 0; i < count; i++)
+            if (states[i] == dynamic_state::primitive_topology)
+                st->topology = values[i];
+}
+
+// the game's state put back after URTI's commands in its list: its pipeline, its graphics root signature and arguments (through ReShade, which
+// turns its handles back into Direct3D's), its targets, viewports, scissors and topology
+void InjRestore(command_list* cmd, ID3D12GraphicsCommandList* l, const InjListState& s)
+{
+    if (s.pso)
+        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(s.pso));
+    if (s.gfxLayout)
+    {
+        l->SetGraphicsRootSignature(reinterpret_cast<ID3D12RootSignature*>(s.gfxLayout));
+        const pipeline_layout layout = { s.gfxLayout };
+        for (uint32_t p = 0; p < 64; p++)
+        {
+            const InjRootArg& a = s.args[p];
+            if (a.kind == 1)
+            {
+                for (uint32_t i = 0; i < 64;)
+                {
+                    if (!(a.mask >> i & 1))
+                    {
+                        i++;
+                        continue;
+                    }
+                    uint32_t j = i;
+                    while (j < 64 && (a.mask >> j & 1))
+                        j++;
+                    l->SetGraphicsRoot32BitConstants(p, j - i, a.consts.data() + i, i);
+                    i = j;
+                }
+            }
+            else if (a.kind == 2)
+            {
+                // a root descriptor: its buffer and offset back to the GPU address (no buffer: the address itself)
+                buffer_range b = {};
+                std::memcpy(&b, a.desc, sizeof(b));
+                const D3D12_GPU_VIRTUAL_ADDRESS va = b.buffer.handle ? reinterpret_cast<ID3D12Resource*>(b.buffer.handle)->GetGPUVirtualAddress() + b.offset : b.offset;
+                if (a.type == descriptor_type::constant_buffer)
+                    l->SetGraphicsRootConstantBufferView(p, va);
+                else if (a.type == descriptor_type::buffer_shader_resource_view || a.type == descriptor_type::shader_resource_view)
+                    l->SetGraphicsRootShaderResourceView(p, va);
+                else if (a.type == descriptor_type::buffer_unordered_access_view || a.type == descriptor_type::unordered_access_view)
+                    l->SetGraphicsRootUnorderedAccessView(p, va);
+            }
+            else if (a.kind == 3)
+            {
+                const descriptor_table t = { a.table };
+                cmd->bind_descriptor_tables(shader_stage::all_graphics, layout, p, 1, &t);
+            }
+        }
+    }
+    if (s.rtSet)
+        cmd->bind_render_targets_and_depth_stencil(s.rtCount, s.rtv, s.dsv);
+    else
+        l->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    if (s.vpCount)
+        cmd->bind_viewports(0, s.vpCount, s.vp);
+    if (s.scCount)
+        cmd->bind_scissor_rects(0, s.scCount, s.sc);
+    if (s.topology)
+    {
+        const dynamic_state d = dynamic_state::primitive_topology;
+        cmd->bind_pipeline_states(1, &d, &s.topology);
+    }
 }
 
 void InjTransition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b, UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
@@ -1191,13 +1429,13 @@ void InjPresent(swapchain* swap)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
             "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu; "
-            "image from an earlier barrier %llu; inside the game's list before its upscaler %llu (no recent image %llu, upscaler on a compute queue %llu; lists armed %llu, upscaler not met %llu)",
+            "image from an earlier barrier %llu; inside the game's list before its upscaler %llu (no recent image %llu, upscaler on a compute queue %llu; in a list begun before its state was followed %llu)",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
             (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load(),
             (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load(), (unsigned long long)g_injColourEarlier.load(),
             (unsigned long long)g_injInList.load(), (unsigned long long)g_injInListNoColour.load(), (unsigned long long)g_injInListCompute.load(),
-            (unsigned long long)g_injArmed.load(), (unsigned long long)g_injArmMissed.load());
+            (unsigned long long)g_injStateUnknown.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
@@ -1269,7 +1507,7 @@ void InjOverlay(effect_runtime*)
     if (ImGui::Checkbox("URTI on", &on))
         g_injOff = !on;
     ImGui::SameLine();
-    ImGui::TextDisabled("(F7: ReShade effects on / off)");
+    ImGui::TextDisabled("(Ctrl+F7: URTI on / off)");
     ImGui::SeparatorText("Presets");
     static const char* names[] = { "Performance", "Balanced", "Quality", "Cinematic" };
     for (int k = 0; k < 4; k++)
@@ -1372,25 +1610,7 @@ bool InjUpscalerModule(HMODULE m)
     return up;
 }
 
-// the upscaler's library among the callers (its frames in the call stack); callers: the modules met, for the log
-bool InjUpscalerCaller(std::wstring* callers)
-{
-    void* frames[62] = {};
-    const USHORT n = RtlCaptureStackBackTrace(1, 62, frames, nullptr);
-    HMODULE last = nullptr;
-    for (USHORT i = 0; i < n; i++)
-    {
-        HMODULE m = nullptr;
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(frames[i]), &m) || !m)
-            continue;
-        if (InjUpscalerModule(m))
-            return true;
-        if (callers && m != last && callers->size() < 400)
-            *callers += (callers->empty() ? L"" : L" < ") + InjModuleName(m);
-        last = m;
-    }
-    return false;
-}
+
 
 void InjInitPipeline(device*, pipeline_layout, uint32_t, const pipeline_subobject*, pipeline pipe)
 {
@@ -1417,39 +1637,8 @@ void InjBindPipeline(command_list* cmd, pipeline_stage, pipeline pipe)
 {
     if (g_injMode != 2 || g_engine.load(std::memory_order_relaxed) != Engine::unreal || !pipe.handle)
         return;
+    InjStatePipeline(cmd, pipe);
     const uint32_t present = g_injPresent.load(std::memory_order_relaxed);
-    // the armed list (an upscaler's output made writable alone in it): the upscaler's own first pipeline there takes URTI's composite
-    if (const uint64_t native = cmd->get_native(); g_injArmedList.load(std::memory_order_relaxed) == native)
-    {
-        static std::atomic<int> shown{ 0 };
-        std::wstring callers;
-        const bool up = InjUpscalerCaller(&callers);
-        InjMark armed;
-        bool go = false;
-        {
-            std::lock_guard<std::mutex> lock(g_injMutex);
-            if (g_injArmedList.load() != native)
-                return;
-            if (present > g_injArmedPresent + 1)
-                g_injArmedList.store(0), g_injArmMissed++;
-            else if (up)
-                armed = g_injArmedMark, go = true, g_injArmedList.store(0);
-            else if (++g_injArmedBinds >= 64)
-                g_injArmedList.store(0), g_injArmMissed++;
-        }
-        if (!up && shown.fetch_add(1) < 8)
-            Log("URTI inject: armed list, a pipeline bound by: %ls", callers.c_str());
-        if (!go)
-            return;
-        ID3D12GraphicsCommandList* l = reinterpret_cast<ID3D12GraphicsCommandList*>(native);
-        std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
-        const bool done = g_inj.list && InjRecord(armed, l);
-        // (always: URTI's pipeline may be bound even when it gave up half-way)
-        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(pipe.handle));
-        if (done && g_injInList.fetch_add(1) == 0)
-            Log("URTI inject: composite recorded inside the game's list, just before its upscaler's first pipeline (its output made writable alone earlier)");
-        return;
-    }
     InjMark mark;
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
@@ -1471,13 +1660,20 @@ void InjBindPipeline(command_list* cmd, pipeline_stage, pipeline pipe)
         g_injInListCompute++; // (an upscaler on a compute queue: a draw cannot go there)
         return;
     }
+    InjListState* st = InjStateFor(cmd);
+    if (!st->valid)
+    {
+        g_injStateUnknown++;
+        return;
+    }
     mark.hasCam = UeCurrentView(mark.cam);
     std::lock_guard<std::mutex> gpuLock(g_injGpuMutex);
     if (!g_inj.list)
         return;
-    if (InjRecord(mark, l))
+    const bool done = InjRecord(mark, l) != nullptr;
+    InjRestore(cmd, l, *st); // (its pipeline, the upscaler's, among it)
+    if (done)
     {
-        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(pipe.handle));
         if (g_injInList.fetch_add(1) == 0)
             Log("URTI inject: composite recorded inside the game's list, just before its upscaler (its barriers did not show the image)");
     }
@@ -1493,6 +1689,13 @@ void InjRegister()
     reshade::register_event<reshade::addon_event::init_command_queue>(InjInitQueue);
     reshade::register_event<reshade::addon_event::init_pipeline>(InjInitPipeline);
     reshade::register_event<reshade::addon_event::bind_pipeline>(InjBindPipeline);
+    reshade::register_event<reshade::addon_event::push_constants>(InjStateConstants);
+    reshade::register_event<reshade::addon_event::push_descriptors>(InjStateDescriptors);
+    reshade::register_event<reshade::addon_event::bind_descriptor_tables>(InjStateTables);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(InjStateTargets);
+    reshade::register_event<reshade::addon_event::bind_viewports>(InjStateViewports);
+    reshade::register_event<reshade::addon_event::bind_scissor_rects>(InjStateScissors);
+    reshade::register_event<reshade::addon_event::bind_pipeline_states>(InjStateDynamic);
     reshade::register_overlay("URTI", InjOverlay);
     Log("URTI inject: %s before the game's upscaler (motion vector scale %.3g, %.3g)", g_injMode == 1 ? "test (left half tinted red)" : "URTI's composite", g_injMvScale[0], g_injMvScale[1]);
 }
