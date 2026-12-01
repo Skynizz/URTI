@@ -93,6 +93,12 @@ struct InjSeen
 };
 std::unordered_map<uint64_t, InjSeen> g_injSeen;
 std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 };
+// adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
+// 0 measured, 1 the game's, 2 URTI's own)
+int g_injMotionSrc = 0, g_injNormalSrc = 0;
+bool g_injUseOwnMotion = false, g_injDepthNormals = false, g_injGameMvSeen = false;
+uint64_t g_injOwnMvSum = 0, g_injNormalSums[2] = {};
+float g_injMotionGaps[2] = { -1.0f, -1.0f }, g_injNormalAgree = -1.0f; // last measures: the game's best convention, the camera's own; the normals' agreement
 std::atomic<uint32_t> g_injScreenW{ 0 }, g_injScreenH{ 0 }, g_injPresent{ 0 };
 uint32_t g_injDonePresent = ~0u;
 std::atomic<uint64_t> g_injMarked{ 0 }, g_injDone{ 0 }, g_injBusy{ 0 }, g_injRefused{ 0 }, g_injComposited{ 0 }, g_injNoInput{ 0 };
@@ -404,7 +410,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     {
         g_inj.mvReadbackFull[k] = false;
         const uint32_t* v = nullptr;
-        const D3D12_RANGE range = { 0, 84 };
+        const D3D12_RANGE range = { 0, 96 };
         if (SUCCEEDED(g_inj.mvReadback[k]->Map(0, &range, (void**)&v)) && v)
         {
             // only frames where the camera moves tell the conventions apart: there, the previous colour without motion differs
@@ -435,7 +441,19 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             {
                 for (int i = 0; i < 6; i++)
                     g_inj.mvSums[i] += v[i];
+                g_injOwnMvSum += v[21];
                 g_inj.mvFrames++;
+            }
+            g_injNormalSums[0] += v[22], g_injNormalSums[1] += v[23];
+            if (g_injNormalSums[1] >= 3000)
+            {
+                // the G-buffer's normals against the depth's: below half agreement they are laid out another way than Unreal's usual one
+                g_injNormalAgree = float(double(g_injNormalSums[0]) / double(g_injNormalSums[1]) / 1000.0);
+                const bool depthNormals = g_injNormalSrc == 2 || (g_injNormalSrc == 0 && g_injNormalAgree < 0.55f);
+                if (depthNormals != g_injDepthNormals)
+                    Log("URTI inject: normals %s (agreement of the G-buffer's with the depth's %.2f)", depthNormals ? "from the depth" : "from the G-buffer", g_injNormalAgree);
+                g_injDepthNormals = depthNormals;
+                g_injNormalSums[0] = g_injNormalSums[1] = 0;
             }
             const D3D12_RANGE none = { 0, 0 };
             g_inj.mvReadback[k]->Unmap(0, &none);
@@ -450,8 +468,19 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
             for (int i = 2; i < 5; i++)
                 if (e[i] < e[best])
                     best = i;
-            Log("URTI inject: motion vector check over %u moving frames (mean relative gap): no motion %.3f, pixels %.3f, pixels reversed %.3f, half-screen %.3f, half-screen reversed %.3f",
-                g_inj.mvFrames, e[0], e[1], e[2], e[3], e[4]);
+            const double own = double(g_injOwnMvSum) / double(std::max<uint64_t>(g_inj.mvSums[5], 1)) / 1000.0;
+            Log("URTI inject: motion vector check over %u moving frames (mean relative gap): no motion %.3f, pixels %.3f, pixels reversed %.3f, half-screen %.3f, half-screen reversed %.3f; "
+                "the camera's own motion %.3f",
+                g_inj.mvFrames, e[0], e[1], e[2], e[3], e[4], own);
+            // the game's vectors in their best convention against the camera's own motion: the game's kept when as exact (they follow the
+            // characters too), the camera's own otherwise (vectors in a form not understood, or none)
+            const bool gameGood = g_injGameMvSeen && e[best] < 0.8 * e[0];
+            const bool useOwn = g_injMotionSrc == 2 || (g_injMotionSrc == 0 && (!gameGood || e[best] > own * 1.15));
+            if (useOwn != g_injUseOwnMotion)
+                Log("URTI inject: motion: %s", useOwn ? "the camera's own (more exact than the game's vectors, or none)" : "the game's motion vectors");
+            g_injUseOwnMotion = useOwn;
+            g_injMotionGaps[0] = g_injGameMvSeen ? float(e[best]) : -1.0f, g_injMotionGaps[1] = float(own);
+            g_injOwnMvSum = 0;
             if (!g_injMvFromIni && e[best] < 0.8 * e[0])
             {
                 const float scales[5][2] = { { 0, 0 }, { 1, 1 }, { -1, -1 }, { 0.5f, -0.5f }, { -0.5f, 0.5f } };
@@ -550,6 +579,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
         const bool copies = g_inj.colourBytes >= colourTotal;
         if (copies && !motionOk)
             g_injOwnMotion++;
+        g_injGameMvSeen = motionOk;
         if (!motionOk)
             mfp.Footprint.Width = mfp.Footprint.Height = 1, mfp.Footprint.RowPitch = 0; // (the shader reads no motion buffer then: a single texel)
         if (copies)
@@ -790,7 +820,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 } cc = { uint32_t(rd.Width), rd.Height, cfp.Footprint.RowPitch, f == DXGI_FORMAT_R11G11B10_FLOAT ? 0u : 1u, mfp.Footprint.RowPitch, mfp.Footprint.Width,
                          mfp.Footprint.Height, inputs ? in.maskWidth : 1u, inputs ? in.maskHeight : 1u, in.maskPitch, in.albedoPitch,
                          (prev ? 1u : 0u) | (refl ? 2u : 0u) | (bounce ? 4u : 0u) | (g_injFlags & (8u | 16u | 256u | 512u | 1024u | (worldOk ? 4096u : 0u) | (g_inj.env ? 32768u : 0u) | 262144u | 524288u)) | (inputs ? 32u : 0u) | (depthOk ? 64u : 0u) | (ssrOk ? 128u : 0u) |
-                             (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u) | (albOk ? 65536u : 0u) | (albOk && in.gbAlbBgra ? 131072u : 0u) | (motionOk ? 0u : 1048576u),
+                             (worldOk ? 2048u : 0u) | (histPrevOk ? 8192u : 0u) | (envOk ? 16384u : 0u) | (albOk ? 65536u : 0u) | (albOk && in.gbAlbBgra ? 131072u : 0u) | (motionOk && !g_injUseOwnMotion ? 0u : 1048576u) | (motionOk ? 2097152u : 0u) | (g_injDepthNormals ? 4194304u : 0u),
                          inputs ? in.occlusion * g_injOcclusion : 0.0f, inputs ? in.reflStrength * g_injRefl : 0.0f, inputs ? in.bounceStrength : 0.0f,
                          g_injMvScale[0], g_injMvScale[1], g_injDarkMax, dfp.Footprint.RowPitch, g_inj.frameIndex++,
                          // (URTI's camera form: jitter of opposite sign to Unreal's)
@@ -935,6 +965,7 @@ void InjReadIni(bool first)
           worldDist = 150.0f, env = 0.8f, envDist = 25.0f, gi = 0.5f, giRadius = 3.0f, aoBounce = 1.0f;
     bool world = false, frameCam = false, history = true, light = true;
     InjSwitches sw;
+    int motionSrc = 0, normalSrc = 0;
     bool off = false, mvGiven = false;
     std::ifstream ini(path);
     for (std::string line; std::getline(ini, line);)
@@ -961,6 +992,10 @@ void InjReadIni(bool first)
             world = std::atoi(line.c_str() + 13) != 0;
         if (line.rfind("inject_world_dist=", 0) == 0)
             worldDist = float(std::atof(line.c_str() + 18));
+        if (line.rfind("inject_motion_src=", 0) == 0)
+            motionSrc = std::atoi(line.c_str() + 18);
+        if (line.rfind("inject_normal_src=", 0) == 0)
+            normalSrc = std::atoi(line.c_str() + 18);
         if (line.rfind("inject_ao_on=", 0) == 0)
             sw.ao = std::atoi(line.c_str() + 13) != 0;
         if (line.rfind("inject_ao_bounce_on=", 0) == 0)
@@ -1004,6 +1039,11 @@ void InjReadIni(bool first)
     if (light != g_injLight)
         Log("URTI inject: light mode %s", light ? "on (URTI's own computation skipped)" : "off");
     g_injFrameCam = frameCam, g_injHistory = history, g_injLight = light, g_injSw = sw;
+    g_injMotionSrc = std::clamp(motionSrc, 0, 2), g_injNormalSrc = std::clamp(normalSrc, 0, 2);
+    if (g_injMotionSrc)
+        g_injUseOwnMotion = g_injMotionSrc == 2;
+    if (g_injNormalSrc)
+        g_injDepthNormals = g_injNormalSrc == 2;
     g_injGi = std::clamp(gi, 0.0f, 4.0f), g_injGiRadius = std::clamp(giRadius, 0.25f, 20.0f), g_injAoBounce = std::clamp(aoBounce, 0.0f, 1.0f);
     g_injEnv = std::clamp(env, 0.0f, 2.0f), g_injEnvDist = std::clamp(envDist, 2.0f, 500.0f);
     g_injWorld = world, g_injWorldDist = std::clamp(worldDist, 10.0f, 500.0f);
@@ -1052,7 +1092,7 @@ void InjSaveIni()
         {
             static const char* managed[] = { "inject_off=", "inject_ao=", "inject_ao_radius=", "inject_dark_max=", "inject_ao_bounce=", "inject_gi=", "inject_gi_radius=",
                                              "inject_ssr=", "inject_rough_max=", "inject_env=", "inject_wet=", "inject_flags=", "inject_ao_on=", "inject_ao_bounce_on=",
-                                             "inject_gi_on=", "inject_ssr_on=", "inject_env_on=" };
+                                             "inject_gi_on=", "inject_ssr_on=", "inject_env_on=", "inject_motion_src=", "inject_normal_src=" };
             bool ours = false;
             for (const char* k : managed)
                 ours |= line.rfind(k, 0) == 0;
@@ -1067,9 +1107,9 @@ void InjSaveIni()
     std::snprintf(b, sizeof(b),
                   "inject_off=%d\ninject_ao_on=%d\ninject_ao=%.3f\ninject_ao_radius=%.3f\ninject_dark_max=%.3f\ninject_ao_bounce_on=%d\ninject_ao_bounce=%.3f\n"
                   "inject_gi_on=%d\ninject_gi=%.3f\ninject_gi_radius=%.3f\ninject_ssr_on=%d\ninject_ssr=%.3f\ninject_rough_max=%.3f\ninject_env_on=%d\ninject_env=%.3f\n"
-                  "inject_wet=%.3f\ninject_flags=0\n",
+                  "inject_wet=%.3f\ninject_flags=0\ninject_motion_src=%d\ninject_normal_src=%d\n",
                   g_injOff ? 1 : 0, g_injSw.ao ? 1 : 0, g_injAo, g_injAoRadius, g_injDarkMax, g_injSw.aoBounce ? 1 : 0, g_injAoBounce, g_injSw.gi ? 1 : 0, g_injGi,
-                  g_injGiRadius, g_injSw.ssr ? 1 : 0, g_injSsr, g_injRoughMax, g_injSw.env ? 1 : 0, g_injEnv, g_injWet);
+                  g_injGiRadius, g_injSw.ssr ? 1 : 0, g_injSsr, g_injRoughMax, g_injSw.env ? 1 : 0, g_injEnv, g_injWet, g_injMotionSrc, g_injNormalSrc);
     out << b;
     out.close();
     // (read back at once: the file's new time, so the next periodic read does not undo anything)
@@ -1144,6 +1184,24 @@ void InjOverlay(effect_runtime*)
     ImGui::EndDisabled();
     ImGui::TextDisabled("smooth enough %.0f %%, reflection found %.0f %%, from the probe %.0f %%", g_injReflStats[0], g_injReflStats[1], g_injReflStats[2]);
     ImGui::EndDisabled();
+    ImGui::SeparatorText("Adaptation to this game (measured while playing)");
+    ImGui::Text("Pass before the upscaler: %ux%u%s", g_inj.colourW, g_inj.colourH, g_inj.colourW ? "" : " (not found yet)");
+    if (g_injMotionGaps[1] < 0)
+        ImGui::TextUnformatted("Motion: being measured (move the camera)");
+    else
+        ImGui::Text("Motion: %s (gap: game's %s, camera's own %.3f)", g_injUseOwnMotion ? "camera's own" : "game's vectors",
+                    g_injMotionGaps[0] < 0 ? "none" : (std::to_string(g_injMotionGaps[0]).substr(0, 5)).c_str(), g_injMotionGaps[1]);
+    if (g_injNormalAgree < 0)
+        ImGui::TextUnformatted("Normals: being measured");
+    else
+        ImGui::Text("Normals: %s (agreement with the depth %.2f)", g_injDepthNormals ? "from the depth" : "game's G-buffer", g_injNormalAgree);
+    static const char* srcs[] = { "Measured", "Game's", "URTI's own" };
+    ImGui::Combo("Motion source##msrc", &g_injMotionSrc, srcs, 3);
+    ImGui::Combo("Normal source##nsrc", &g_injNormalSrc, srcs, 3);
+    if (g_injMotionSrc)
+        g_injUseOwnMotion = g_injMotionSrc == 2;
+    if (g_injNormalSrc)
+        g_injDepthNormals = g_injNormalSrc == 2;
     ImGui::SeparatorText("View");
     static const char* views[] = { "Final image", "Bounce light alone", "Surfaces' colour", "Material (roughness, metal)", "Normals", "Reflections found", "Environment probe" };
     static const uint32_t viewFlags[] = { 0u, 262144u, 524288u, 256u, 512u, 1024u, 32768u };

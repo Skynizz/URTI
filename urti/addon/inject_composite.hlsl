@@ -59,7 +59,9 @@ cbuffer Constants : register(b0)
                       // traced in it; view 4096: the world map seen from the camera; 8192 URTI's previous history valid; 16384 environment probe;
                       // view 32768: the probe from the camera; 65536 surfaces' own colour valid, 131072 in blue-green-red order; view 262144: the
                       // light bounce alone; view 524288: the surfaces' own colour; 1048576 no motion vectors from the game: the camera's own
-                      // motion computed from the depth and the previous frame's camera (moving characters excepted)
+                      // motion computed from the depth and the previous frame's camera (moving characters excepted); 2097152 the game's motion
+                      // vectors copied (measured against the camera's own motion either way); 4194304 normals from the depth (the G-buffer's
+                      // did not match it: another layout)
     float occlusion;  // share of the mask applied
     float reflStrength;
     float bounceStrength;
@@ -204,8 +206,27 @@ float3 ToWorld(float3 v) // camera-space direction -> world
 
 float3 ViewPos(int2 t);
 
-// Unreal's world normal of this pixel, in camera space (x right, y up, z forward)
+float3 GbufferNormal(int2 t);
+
+// the normal from the depth (the flatter side at silhouettes), facing the camera
+float3 DepthNormal(int2 t)
+{
+    const float3 P = ViewPos(t), l = ViewPos(t - int2(1, 0)), r = ViewPos(t + int2(1, 0)), u = ViewPos(t - int2(0, 1)), d = ViewPos(t + int2(0, 1));
+    const float3 dx = abs(r.z - P.z) < abs(P.z - l.z) ? r - P : P - l;
+    const float3 dy = abs(d.z - P.z) < abs(P.z - u.z) ? d - P : P - u;
+    float3 n = cross(dy, dx);
+    n = dot(n, n) > 1e-12 ? normalize(n) : float3(0, 0, -1);
+    return dot(n, P) > 0 ? -n : n;
+}
+
+// this pixel's normal in camera space: the G-buffer's, or the depth's when the game's G-buffer is laid out another way
 float3 ViewNormal(int2 t)
+{
+    return (flags & 4194304) ? DepthNormal(t) : GbufferNormal(t);
+}
+
+// Unreal's world normal of this pixel, in camera space (x right, y up, z forward)
+float3 GbufferNormal(int2 t)
 {
     const uint v = gnormal.Load(t.y * gnPitch + t.x * 4);
     const float3 n = normalize(float3(v & 1023, (v >> 10) & 1023, (v >> 20) & 1023) / 1023.0 * 2.0 - 1.0);
@@ -456,16 +477,23 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const int2 mp = clamp(int2(float2(p) * float2(mvWidth, mvHeight) / float2(width, height)), int2(0, 0), int2(mvWidth - 1, mvHeight - 1));
     const uint mvv = motion.Load(mp.y * mvPitch + mp.x * 4);
     const bool ownMotion = (flags & 1048576) != 0;
-    const float2 mv = ownMotion ? CameraMotion(p) : float2(f16tof32(mvv), f16tof32(mvv >> 16));
+    const float2 gmv = (flags & 2097152) ? float2(f16tof32(mvv), f16tof32(mvv >> 16)) : 0;
+    const float2 mv = ownMotion ? CameraMotion(p) : gmv;
     const float2 mvs = ownMotion ? float2(1, 1) : float2(mvScaleX, mvScaleY);
-    if ((flags & 1) && !ownMotion && uint(p.x + p.y * 7) % 61 == 0)
+    // (both measured on the same pixels: the game's vectors in each convention, and the camera's own motion at byte 84)
+    if ((flags & 1) && uint(p.x + p.y * 7) % 61 == 0)
     {
+        {
+            const float2 at = float2(p) + 0.5 + CameraMotion(p);
+            const float g = all(at >= 0.0) && all(at < float2(width, height)) ? min(abs(Luma(SampleColour(prev, at)) - Luma(c)) / (Luma(c) + 0.02), 1.0) : 1.0;
+            mvCheck.InterlockedAdd(84, uint(g * 1000.0));
+        }
         const float2 scales[5] = { float2(0, 0), float2(1, 1), float2(-1, -1), float2(0.5 * width, -0.5 * height), float2(-0.5 * width, 0.5 * height) };
         const float l = Luma(c);
         // (relative gap, bright and dark areas alike; capped: a disocclusion counts as one)
         [unroll] for (uint k = 0; k < 5; k++)
         {
-            const float2 at = float2(p) + 0.5 + mv * scales[k];
+            const float2 at = float2(p) + 0.5 + gmv * scales[k];
             const float g = all(at >= 0.0) && all(at < float2(width, height)) ? min(abs(Luma(SampleColour(prev, at)) - l) / (l + 0.02), 1.0) : 1.0;
             mvCheck.InterlockedAdd(k * 4, uint(g * 1000.0));
         }
@@ -619,6 +647,13 @@ float4 ps(float4 position : SV_Position) : SV_Target
             mvCheck.InterlockedAdd(36, model != 0 && rough < roughMax ? 1u : 0u);
             mvCheck.InterlockedAdd(44, uint(saturate(float(mv8 & 255) / 255.0) * 1000.0));
             mvCheck.InterlockedAdd(48, uint(saturate(dot(N, float3(worldUpX, worldUpY, worldUpZ)) * 0.5 + 0.5) * 1000.0));
+            // the G-buffer's normal against the depth's, on flat places only (bytes 88: agreement x 1000, 92: places)
+            const float3 l = ViewPos(p - int2(1, 0)), r = ViewPos(p + int2(1, 0)), u = ViewPos(p - int2(0, 1)), d = ViewPos(p + int2(0, 1));
+            if (model != 0 && P.z < 60.0 && abs(l.z + r.z - 2.0 * P.z) < 0.002 * P.z && abs(u.z + d.z - 2.0 * P.z) < 0.002 * P.z)
+            {
+                mvCheck.InterlockedAdd(88, uint(saturate(dot(GbufferNormal(p), DepthNormal(p))) * 1000.0));
+                mvCheck.InterlockedAdd(92, 1);
+            }
         }
         if (flags & 256)
             return float4(rough, metal, model / 15.0, 1);
