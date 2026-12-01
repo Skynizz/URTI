@@ -1440,6 +1440,7 @@ InjBind g_injBinds[] = {
 };
 constexpr int kInjBinds = int(sizeof(g_injBinds) / sizeof(g_injBinds[0]));
 int g_injCapture = -1; // the key being chosen in the menu (-1: none)
+uint32_t g_injOverlayPresent = 0; // the last present with URTI's menu drawn (a choice left waiting when the menu closed is cancelled)
 
 int InjMods()
 {
@@ -1462,6 +1463,33 @@ std::string InjKeyName(int vk, int mods)
     return s + name;
 }
 
+// ReShade's own keys (ReShade.ini beside the game: KeyOverlay, KeyEffects, KeyScreenshot, as virtual key and Ctrl, Shift, Alt): never one of
+// URTI's. Stellar Blade: the key pressed to close the menu was taken for URTI's, which then went off every time the menu closed
+bool InjReshadeKey(int vk, int mods)
+{
+    static std::vector<std::pair<int, int>> keys;
+    static bool read = false;
+    if (!read)
+    {
+        read = true;
+        std::ifstream ini(g_dir + "\\ReShade.ini");
+        for (std::string line; std::getline(ini, line);)
+            for (const char* k : { "KeyOverlay=", "KeyEffects=", "KeyScreenshot=", "KeyReload=", "KeyNextPreset=", "KeyPreviousPreset=" })
+                if (line.rfind(k, 0) == 0)
+                {
+                    int v = 0, c = 0, s = 0, a = 0;
+                    if (std::sscanf(line.c_str() + std::strlen(k), "%d,%d,%d,%d", &v, &c, &s, &a) >= 1 && v)
+                        keys.emplace_back(v, (c ? 1 : 0) | (s ? 2 : 0) | (a ? 4 : 0));
+                }
+        if (keys.empty())
+            keys.emplace_back(VK_HOME, 0); // (ReShade's default menu key)
+    }
+    for (const auto& [v, m] : keys)
+        if (v == vk && m == mods)
+            return true;
+    return false;
+}
+
 void InjKeys()
 {
     static bool was[kInjBinds] = {};
@@ -1469,11 +1497,13 @@ void InjKeys()
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     const bool front = pid == GetCurrentProcessId();
     const int mods = InjMods();
+    if (g_injCapture >= 0 && g_injPresent.load() > g_injOverlayPresent + 2)
+        g_injCapture = -1;
     for (int i = 0; i < kInjBinds; i++)
     {
         InjBind& b = g_injBinds[i];
         const bool down = b.vk && (GetAsyncKeyState(b.vk) & 0x8000) != 0;
-        if (down && !was[i] && front && mods == b.mods && g_injCapture < 0)
+        if (down && !was[i] && front && mods == b.mods && g_injCapture < 0 && !InjReshadeKey(b.vk, b.mods))
         {
             *b.target = !*b.target;
             Log("URTI inject: %s %s (%s)", b.name, (*b.target != b.invert) ? "on" : "off", InjKeyName(b.vk, b.mods).c_str());
@@ -1691,6 +1721,7 @@ void InjOverlay(effect_runtime*)
         g_injOff = !on;
     ImGui::SameLine();
     ImGui::TextDisabled("(%s)", InjKeyName(g_injBinds[0].vk, g_injBinds[0].mods).c_str());
+    g_injOverlayPresent = g_injPresent.load();
     if (ImGui::CollapsingHeader("Keys"))
     {
         // a key chosen: the button clicked, then the key pressed (with Ctrl, Shift or Alt if wanted); Escape cancels, Backspace removes it
@@ -1710,6 +1741,9 @@ void InjOverlay(effect_runtime*)
             ImGui::TextUnformatted(b.name);
             ImGui::PopID();
         }
+        static bool refused = false;
+        if (refused)
+            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "That key is ReShade's own: choose another.");
         if (g_injCapture >= 0)
             for (int vk = 8; vk < 255; vk++)
             {
@@ -1720,6 +1754,9 @@ void InjOverlay(effect_runtime*)
                 if (!pressed)
                     continue;
                 InjBind& b = g_injBinds[g_injCapture];
+                refused = vk != VK_ESCAPE && vk != VK_BACK && InjReshadeKey(vk, InjMods());
+                if (refused)
+                    continue; // (still waiting for another key)
                 if (vk == VK_BACK)
                     b.vk = 0, b.mods = 0;
                 else if (vk != VK_ESCAPE)
