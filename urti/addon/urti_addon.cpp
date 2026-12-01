@@ -2685,7 +2685,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
             sum = 0, count = 0;
         }
     }
-    if (UrtiKey(VK_F7))
+    if (g_injMode != 2 && UrtiKey(VK_F7)) // (inject=1: URTI's own keys, chosen in its menu)
     {
         live.enabled = !live.enabled;
         Log("URTI: live RT effects %s", live.enabled ? "on" : "off");
@@ -2814,7 +2814,7 @@ void OnPresent(command_queue* queue, swapchain* swap, const rect*, const rect*, 
     if (UrtiKey(VK_F5))
         live.toggleSplit = true;
     // F4: full-screen before / after, instant (only laying the effect on the image is skipped, the computation goes on)
-    if (UrtiKey(VK_F4))
+    if (g_injMode != 2 && UrtiKey(VK_F4))
     {
         live.showGameOnly = !live.showGameOnly;
         Log("URTI live: Ctrl+F4, %s", live.showGameOnly ? "the game's image alone (before)" : "image with URTI (after)");

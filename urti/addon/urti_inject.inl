@@ -1421,6 +1421,67 @@ void InjInitQueue(command_queue* queue)
     PatchVtable(reinterpret_cast<void*>(queue->get_native()), 10, reinterpret_cast<void*>(&InjHookExecute), reinterpret_cast<void**>(&g_injExecute), "ExecuteCommandLists (injection)");
 }
 
+// the player's keys (URTI's menu, section Keys; urti.ini inject_key_<name>=<virtual key>,<modifiers: 1 Ctrl, 2 Shift, 4 Alt>): each turns one
+// switch on or off, at the moment its key goes down with exactly its modifiers, while the game's window is in front
+struct InjBind
+{
+    const char* name;  // in the menu
+    const char* key;   // in urti.ini
+    bool* target;
+    bool invert;       // (URTI's own switch is "off")
+    int vk, mods;
+};
+InjBind g_injBinds[] = {
+    { "URTI on / off (before / after)", "inject_key_urti=", &g_injOff, true, VK_F7, 1 },
+    { "Ambient occlusion", "inject_key_ao=", &g_injSw.ao, false, 0, 0 },
+    { "Coloured occlusion", "inject_key_ao_bounce=", &g_injSw.aoBounce, false, 0, 0 },
+    { "Reflections", "inject_key_ssr=", &g_injSw.ssr, false, 0, 0 },
+    { "Light bounce", "inject_key_gi=", &g_injSw.gi, false, 0, 0 },
+};
+constexpr int kInjBinds = int(sizeof(g_injBinds) / sizeof(g_injBinds[0]));
+int g_injCapture = -1; // the key being chosen in the menu (-1: none)
+
+int InjMods()
+{
+    return ((GetAsyncKeyState(VK_CONTROL) & 0x8000) ? 1 : 0) | ((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2 : 0) | ((GetAsyncKeyState(VK_MENU) & 0x8000) ? 4 : 0);
+}
+
+std::string InjKeyName(int vk, int mods)
+{
+    if (!vk)
+        return "none";
+    std::string s = std::string(mods & 1 ? "Ctrl+" : "") + (mods & 2 ? "Shift+" : "") + (mods & 4 ? "Alt+" : "");
+    char name[64] = {};
+    LONG scan = LONG(MapVirtualKeyA(UINT(vk), MAPVK_VK_TO_VSC)) << 16;
+    // (keys of the extended block: arrows, Insert, Delete, Home, End, page keys)
+    if ((vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE || vk == VK_DIVIDE || vk == VK_NUMLOCK)
+        scan |= 1 << 24;
+    if (GetKeyNameTextA(scan, name, sizeof(name)) > 0)
+        return s + name;
+    std::snprintf(name, sizeof(name), "key %d", vk);
+    return s + name;
+}
+
+void InjKeys()
+{
+    static bool was[kInjBinds] = {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    const bool front = pid == GetCurrentProcessId();
+    const int mods = InjMods();
+    for (int i = 0; i < kInjBinds; i++)
+    {
+        InjBind& b = g_injBinds[i];
+        const bool down = b.vk && (GetAsyncKeyState(b.vk) & 0x8000) != 0;
+        if (down && !was[i] && front && mods == b.mods && g_injCapture < 0)
+        {
+            *b.target = !*b.target;
+            Log("URTI inject: %s %s (%s)", b.name, (*b.target != b.invert) ? "on" : "off", InjKeyName(b.vk, b.mods).c_str());
+        }
+        was[i] = down;
+    }
+}
+
 void InjReadIni(bool first)
 {
     FILETIME& seen = g_injIniSeen;
@@ -1502,6 +1563,13 @@ void InjReadIni(bool first)
             dark = float(std::atof(line.c_str() + 16));
         if (line.rfind("inject_off=", 0) == 0)
             off = std::atoi(line.c_str() + 11) != 0;
+        for (InjBind& b : g_injBinds)
+            if (line.rfind(b.key, 0) == 0)
+            {
+                int vk = 0, mods = 0;
+                if (std::sscanf(line.c_str() + std::strlen(b.key), "%d,%d", &vk, &mods) >= 1)
+                    b.vk = std::clamp(vk, 0, 254), b.mods = mods & 7;
+            }
     }
     g_injFlags = flags, g_injOcclusion = occ, g_injRefl = refl, g_injOff = off, g_injDarkMax = std::clamp(dark, 0.0f, 1.0f);
     if (world != g_injWorld)
@@ -1533,6 +1601,8 @@ void InjPresent(swapchain* swap)
         return;
     if (g_injPresent.load() % 60 == 0)
         InjReadIni(false);
+    if (g_injMode == 2)
+        InjKeys();
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
@@ -1566,7 +1636,7 @@ void InjSaveIni()
             static const char* managed[] = { "inject_off=", "inject_ao=", "inject_ao_radius=", "inject_dark_max=", "inject_ao_bounce=", "inject_gi=", "inject_gi_radius=",
                                              "inject_ssr=", "inject_rough_max=", "inject_env=", "inject_wet=", "inject_flags=", "inject_ao_on=", "inject_ao_bounce_on=",
                                              "inject_gi_on=", "inject_ssr_on=", "inject_env_on=", "inject_motion_src=", "inject_normal_src=" };
-            bool ours = false;
+            bool ours = line.rfind("inject_key_", 0) == 0;
             for (const char* k : managed)
                 ours |= line.rfind(k, 0) == 0;
             if (!ours && !line.empty())
@@ -1584,6 +1654,8 @@ void InjSaveIni()
                   g_injOff ? 1 : 0, g_injSw.ao ? 1 : 0, g_injAo, g_injAoRadius, g_injDarkMax, g_injSw.aoBounce ? 1 : 0, g_injAoBounce, g_injSw.gi ? 1 : 0, g_injGi,
                   g_injGiRadius, g_injSw.ssr ? 1 : 0, g_injSsr, g_injRoughMax, g_injSw.env ? 1 : 0, g_injEnv, g_injWet, g_injMotionSrc, g_injNormalSrc);
     out << b;
+    for (const InjBind& k : g_injBinds)
+        out << k.key << k.vk << "," << k.mods << "\n";
     out.close();
     // (read back at once: the file's new time, so the next periodic read does not undo anything)
     InjReadIni(false);
@@ -1618,7 +1690,46 @@ void InjOverlay(effect_runtime*)
     if (ImGui::Checkbox("URTI on", &on))
         g_injOff = !on;
     ImGui::SameLine();
-    ImGui::TextDisabled("(Ctrl+F7: URTI on / off)");
+    ImGui::TextDisabled("(%s)", InjKeyName(g_injBinds[0].vk, g_injBinds[0].mods).c_str());
+    if (ImGui::CollapsingHeader("Keys"))
+    {
+        // a key chosen: the button clicked, then the key pressed (with Ctrl, Shift or Alt if wanted); Escape cancels, Backspace removes it
+        static bool prev[256] = {};
+        for (int i = 0; i < kInjBinds; i++)
+        {
+            InjBind& b = g_injBinds[i];
+            ImGui::PushID(i);
+            const std::string label = g_injCapture == i ? "press a key... (Esc: cancel, Backspace: none)" : InjKeyName(b.vk, b.mods);
+            if (ImGui::Button(label.c_str(), ImVec2(280, 0)) && g_injCapture < 0)
+            {
+                g_injCapture = i;
+                for (int vk = 0; vk < 256; vk++)
+                    prev[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(b.name);
+            ImGui::PopID();
+        }
+        if (g_injCapture >= 0)
+            for (int vk = 8; vk < 255; vk++)
+            {
+                const bool modifier = vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN;
+                const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                const bool pressed = down && !prev[vk] && !modifier;
+                prev[vk] = down;
+                if (!pressed)
+                    continue;
+                InjBind& b = g_injBinds[g_injCapture];
+                if (vk == VK_BACK)
+                    b.vk = 0, b.mods = 0;
+                else if (vk != VK_ESCAPE)
+                    b.vk = vk, b.mods = InjMods();
+                Log("URTI inject: key for %s: %s", b.name, InjKeyName(b.vk, b.mods).c_str());
+                g_injCapture = -1;
+                InjSaveIni();
+                break;
+            }
+    }
     ImGui::SeparatorText("Presets");
     static const char* names[] = { "Performance", "Balanced", "Quality", "Cinematic" };
     for (int k = 0; k < 4; k++)
