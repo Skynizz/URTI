@@ -446,6 +446,44 @@ float2 CameraMotion(int2 p)
     return (ndc - here) * float2(0.5 * width, -0.5 * height);
 }
 
+// this point's distance along the previous frame's camera axis (the camera's motion only: what a still surface had there), or its own
+float PrevViewZ(float3 P)
+{
+    const float3 w = ToWorld(P) + float3(camX - prevCamX, camY - prevCamY, camZ - prevCamZ);
+    const float z = dot(w, float3(prevFwdX, prevFwdY, prevFwdZ));
+    return prevP00 > 0 && z > 0.01 ? z : P.z;
+}
+
+// one pixel of URTI's history, kept when it was this same surface (its distance then, against what this point had: the camera's motion
+// counted, or unchanged for what moves with the camera)
+struct HistTap
+{
+    float dark, w, len;
+    float3 cw, gi;
+};
+bool HistLoad(int2 q, float zNow, float zPrev, out HistTap t)
+{
+    t = (HistTap)0;
+    if (any(q < 0) || any(q >= int2(width, height)))
+        return false;
+    const uint4 h = histPrev.Load4((q.y * width + q.x) * 32);
+    const uint2 h2 = histPrev.Load2((q.y * width + q.x) * 32 + 16);
+    const float hz = asfloat(h.y);
+    const float tolPrev = 0.03 * zPrev + 0.05, tolNow = 0.05 * zNow + 0.1;
+    if (!isfinite(hz) || (abs(hz - zPrev) > tolPrev && abs(hz - zNow) > tolNow))
+        return false;
+    t.dark = asfloat(h.x);
+    t.cw = float3(f16tof32(h.z), f16tof32(h.z >> 16), f16tof32(h.w));
+    t.w = f16tof32(h.w >> 16);
+    t.gi = float3(f16tof32(h2.x), f16tof32(h2.x >> 16), f16tof32(h2.y));
+    t.len = f16tof32(h2.y >> 16);
+    if (!isfinite(t.dark) || !all(isfinite(t.cw)) || !isfinite(t.w) || !isfinite(t.len))
+        return false;
+    if (!all(isfinite(t.gi)))
+        t.gi = 0;
+    return true;
+}
+
 void vs(uint id : SV_VertexID, out float4 position : SV_Position)
 {
     const float2 uv = float2((id << 1) & 2, id & 2);
@@ -538,29 +576,51 @@ float4 ps(float4 position : SV_Position) : SV_Target
         return float4(e.w > 0 ? e.rgb : float3(0.04, 0.0, 0.04), 1);
     }
     // URTI's history at this point's place in the previous frame
+    // (read between the four pixels around its previous place, each kept when it was this surface; none of them: its neighbours there of the
+    // same surface, a place just uncovered taking its surroundings' history rather than one frame's noise. Read at the nearest pixel alone
+    // and compared with this frame's distance, the history was dropped at every edge and on every surface the camera came closer to: the
+    // occlusion and the reflections showed their raw noise as dots while moving, Dawnwalker 2026-12-01)
     const float viewZ = ViewPos(p).z;
+    const float viewZPrev = PrevViewZ(ViewPos(p));
     bool histOk = false;
-    float hDark = 0, hW = 0;
+    float hDark = 0, hW = 0, hLen = 0;
     float3 hCW = 0, hGI = 0;
     if (flags & 8192)
     {
-        const int2 hp = int2(floor(float2(p) + 0.5 + mv * mvs));
-        if (all(hp >= 0) && all(hp < int2(width, height)))
+        const float2 hpf = float2(p) + mv * mvs; // (the previous place of this pixel's centre, in pixel-centre coordinates)
+        const int2 b = int2(floor(hpf));
+        const float2 f = hpf - b;
+        float wt = 0;
+        [unroll] for (uint k = 0; k < 4; k++)
         {
-            const uint4 h = histPrev.Load4((hp.y * width + hp.x) * 32);
-            const uint2 h2 = histPrev.Load2((hp.y * width + hp.x) * 32 + 16);
-            hGI = float3(f16tof32(h2.x), f16tof32(h2.x >> 16), f16tof32(h2.y));
-            if (!all(isfinite(hGI)))
-                hGI = 0;
-            const float hz = asfloat(h.y);
-            histOk = abs(hz - viewZ) < 0.05 * viewZ + 0.1 && isfinite(asfloat(h.x));
-            hDark = asfloat(h.x);
-            hCW = float3(f16tof32(h.z), f16tof32(h.z >> 16), f16tof32(h.w));
-            hW = f16tof32(h.w >> 16);
-            if (!all(isfinite(hCW)) || !isfinite(hW))
-                histOk = false;
+            const int2 o = int2(k & 1, k >> 1);
+            HistTap t;
+            if (HistLoad(b + o, viewZ, viewZPrev, t))
+            {
+                const float wb = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) + 1e-3;
+                hDark += t.dark * wb, hCW += t.cw * wb, hW += t.w * wb, hGI += t.gi * wb, hLen += t.len * wb, wt += wb;
+            }
+        }
+        if (wt <= 0)
+        {
+            [unroll] for (int y = -1; y <= 2; y++)
+                [unroll] for (int x = -1; x <= 2; x++)
+                {
+                    HistTap t;
+                    if ((x < 0 || x > 1 || y < 0 || y > 1) && HistLoad(b + int2(x, y), viewZ, viewZPrev, t))
+                        hDark += t.dark, hCW += t.cw, hW += t.w, hGI += t.gi, hLen += min(t.len, 3.0), wt += 1.0;
+                }
+        }
+        if (wt > 0)
+        {
+            hDark /= wt, hCW /= wt, hW /= wt, hGI /= wt, hLen /= wt;
+            histOk = true;
         }
     }
+    // the weight of this frame: an average over the frames gathered so far (a young place converges in a few frames, not keeping its first
+    // noisy value for long), then the usual share
+    const float young = histOk ? 1.0 / (hLen + 1.0) : 1.0;
+    const float newLen = histOk ? min(hLen + 1.0, 64.0) : 1.0;
     // occlusion from this frame's depth (everything on screen, Nanite's scenery included), averaged with the history
     float dark = 0;
     if (flags & 64)
@@ -568,7 +628,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float ao = DepthOcclusion(p);
         dark = isfinite(ao) ? aoStrength * (1.0 - saturate(ao)) : 0.0;
         if (histOk)
-            dark = lerp(hDark, dark, 0.15);
+            dark = lerp(hDark, dark, max(0.15, young));
     }
     const float darkAo = dark;
     // URTI's computation, brought from the previous frame
@@ -669,7 +729,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
             uint hits;
             gi = GatherBounce(P, N, gnoise, hits);
             if (histOk)
-                gi = lerp(hGI, gi, 0.1);
+                gi = lerp(hGI, gi, max(0.1, young));
             const float3 alb = AlbedoAt(p);
             // (around the frame's mean: light added near what lights the point, taken from where nothing does. Added alone, the game's
             // exposure took it back over the whole image: nothing seen, and the brightness pumped as the camera moved)
@@ -748,17 +808,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
         float3 cw = cwRaw;
         float wSum = wRaw;
         if (histOk)
-            cw = lerp(hCW, cwRaw, 0.12), wSum = lerp(hW, wRaw, 0.12);
+            cw = lerp(hCW, cwRaw, max(0.12, young)), wSum = lerp(hW, wRaw, max(0.12, young));
         if (wSum > 1e-4)
             c = lerp(c, Expand(cw / wSum), saturate(wSum));
         layers.g = max(layers.g, wSum);
         histOut.Store4((p.y * width + p.x) * 32, uint4(asuint(darkAo), asuint(viewZ), f32tof16(cw.r) | (f32tof16(cw.g) << 16), f32tof16(cw.b) | (f32tof16(wSum) << 16)));
-        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(f32tof16(gi.r) | (f32tof16(gi.g) << 16), f32tof16(gi.b)));
+        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(f32tof16(gi.r) | (f32tof16(gi.g) << 16), f32tof16(gi.b) | (f32tof16(newLen) << 16)));
     }
     else
     {
         histOut.Store4((p.y * width + p.x) * 32, uint4(asuint(darkAo), asuint(viewZ), 0, 0));
-        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(0, 0));
+        histOut.Store2((p.y * width + p.x) * 32 + 16, uint2(0, f32tof16(newLen) << 16));
     }
     // reflection: the reflected point's colour in the previous frame's image (its own light, no user interface)
     if (inside && (flags & 2))
