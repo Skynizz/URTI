@@ -866,8 +866,25 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
                 g_inj.mvFrames, e[0], e[1], e[2], e[3], e[4], own);
             // the game's vectors in their best convention against the camera's own motion: the game's kept when as exact (they follow the
             // characters too), the camera's own otherwise (vectors in a form not understood, or none)
-            const bool gameGood = g_injGameMvSeen && e[best] < 0.8 * e[0];
-            const bool useOwn = g_injMotionSrc == 2 || (g_injMotionSrc == 0 && (!gameGood || e[best] > own * 1.15));
+            // Decided only on windows that tell them apart (the image moved: one source clearly better than no motion), and changed after two
+            // such windows in a row. A window where the camera barely moved (Dawnwalker's cutscenes: game 0.081, own 0.083, none 0.087) had
+            // switched to the camera's own: the characters left trails and the occlusion, its history refused on them, showed as dots
+            static int against = 0;
+            bool useOwn = g_injUseOwnMotion;
+            if (g_injMotionSrc == 2)
+                useOwn = true;
+            else if (g_injMotionSrc == 1)
+                useOwn = false;
+            else if (!g_injGameMvSeen)
+                useOwn = true, against = 0;
+            else if (std::min(e[best], own) < 0.85 * e[0])
+            {
+                const bool gameBetter = e[best] < 0.8 * e[0] && e[best] <= own * 1.15;
+                if (gameBetter != useOwn)
+                    against = 0; // (the current choice confirmed)
+                else if (++against >= 2)
+                    useOwn = !gameBetter, against = 0;
+            }
             if (useOwn != g_injUseOwnMotion)
                 Log("URTI inject: motion: %s", useOwn ? "the camera's own (more exact than the game's vectors, or none)" : "the game's motion vectors");
             g_injUseOwnMotion = useOwn;
