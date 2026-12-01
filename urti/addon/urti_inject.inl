@@ -93,8 +93,37 @@ struct InjSeen
 {
     uint64_t motion = 0, depth = 0, colour = 0; // (colour: the last render-sized image finished as a render target in this list)
     D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
+    bool composited = false; // (URTI's composite already recorded in this list since its reset)
 };
 std::unordered_map<uint64_t, InjSeen> g_injSeen;
+// one composite per frame of the game. Stellar Blade (frame generation on): six real frames in ten had two, at the upscaler's barrier and
+// again at a later output barrier of the same frame; the occlusion was laid twice and URTI's history moved twice, on those frames only:
+// the effect jumped. A second one is refused in a list that already has one, or recorded sooner than half a present's interval after
+// the last (two real frames are at least a present apart, frame generation or not)
+std::chrono::steady_clock::time_point g_injClaimAt{};
+double g_injPresentMs = 0.0; // (presents' interval, averaged)
+std::atomic<uint64_t> g_injSecondList{ 0 }, g_injSecondTime{ 0 }, g_injSecondAtMark{ 0 };
+
+// (g_injMutex held)
+bool InjClaim(uint64_t list)
+{
+    InjSeen& s = g_injSeen[list];
+    if (s.composited)
+    {
+        g_injSecondList++;
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - g_injClaimAt).count();
+    if (g_injPresentMs > 0.0 && ms < 0.5 * g_injPresentMs)
+    {
+        g_injSecondTime++;
+        return false;
+    }
+    g_injClaimAt = now;
+    s.composited = true;
+    return true;
+}
 // the upscaler's own programs (DLSS, FSR, XeSS: pipelines created from their libraries), and the last render-sized image, depth and motion
 // vectors made readable in the frame, with their current state: URTI then goes into the game's list itself, just before the upscaler's
 // first pass, whatever barriers the game prepared it with (Clair Obscur)
@@ -397,8 +426,9 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             // shape: URTI goes inside it here, the input drawn by now
             const auto seen = g_injSeen.find(cmd->get_native());
             if (g_injInListPresent != present && seen != g_injSeen.end() && seen->second.colour && seen->second.colour == g_injLast.colour &&
-                !g_injMarks.count(cmd->get_native()))
+                !g_injMarks.count(cmd->get_native()) && !g_injLast.colourUsed && InjClaim(cmd->get_native()))
             {
+                g_injLast.colourUsed = true;
                 lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState;
                 lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
                 lone.motion = g_injLast.motion, lone.motionState = g_injLast.motionState;
@@ -409,7 +439,8 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             // frame's, if fresh and not given URTI's composite yet
             else if (InjKnown(g_injKnownOut, 4, outHandle))
             {
-                if (g_injLast.colour && !g_injLast.colourUsed && InjKnown(g_injKnownIn, 8, g_injLast.colour) && present <= g_injLast.colourPresent + 1)
+                if (g_injLast.colour && !g_injLast.colourUsed && InjKnown(g_injKnownIn, 8, g_injLast.colour) && present <= g_injLast.colourPresent + 1 &&
+                    InjClaim(cmd->get_native()))
                 {
                     lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState;
                     lone.depth = g_injLast.depth, lone.depthState = g_injLast.depthState;
@@ -431,6 +462,8 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
                     lone.colour = g_injLast.colour, lone.colourState = g_injLast.colourState, go = true;
                 else
                     g_injInListNoColour++;
+                if (go && !InjClaim(cmd->get_native()))
+                    go = false;
                 if (go)
                 {
                     g_injInListPresent = present;
@@ -502,6 +535,7 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         }
     }
     mark.hasCam = UeCurrentView(mark.cam);
+    bool claimed = false;
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
         if (outHandle)
@@ -509,6 +543,12 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
         InjKnow(g_injKnownIn, 8, mark.colour);
         if (mark.colour == g_injLast.colour)
             g_injLast.colourUsed = true;
+        claimed = g_injMode == 2 && InjClaim(cmd->get_native());
+    }
+    if (g_injMode == 2 && !claimed)
+    {
+        g_injSecondAtMark++;
+        return; // (this frame has its composite)
     }
     // URTI's composite recorded here, inside the game's list, the game's state put back after it: the image is drawn by now whichever list
     // drew it. Recorded in a list of URTI's executed before the game's, it went in before the drawing when the game drew the image in that
@@ -1813,6 +1853,17 @@ void InjPresent(swapchain* swap)
     const resource_desc d = swap->get_device()->get_resource_desc(swap->get_current_back_buffer());
     g_injScreenW = d.texture.width, g_injScreenH = d.texture.height;
     const uint32_t p = g_injPresent.fetch_add(1) + 1;
+    {
+        static auto lastAt = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - lastAt).count();
+        lastAt = now;
+        if (ms > 0.5 && ms < 100.0)
+        {
+            std::lock_guard<std::mutex> lock(g_injMutex);
+            g_injPresentMs = g_injPresentMs > 0.0 ? 0.95 * g_injPresentMs + 0.05 * ms : ms;
+        }
+    }
     // per present: B the barrier shape (URTI's list before the game's), L inside the game's list, . nothing (64 kept, logged with the counts)
     {
         static uint64_t last[4] = {}, lastStale = 0;
@@ -1834,9 +1885,9 @@ void InjPresent(swapchain* swap)
         if (++at >= 64 && p % 600 == 0)
             Log("URTI inject: last 64 presents (I inside the game's list at its upscaler's barrier, F at its output alone, B before the game's list, L inside it at a lone "
                 "output, o the output alone with no fresh input, . nothing, a digit: that many): %s; at the barrier %llu (given up %llu), at the output alone %llu, "
-                "no fresh input %llu, input and output in two barriers %llu",
+                "no fresh input %llu, input and output in two barriers %llu; a second composite refused in a frame: in its list %llu, too soon %llu, of which at the upscaler's barrier %llu (presents every %.2f ms)",
                 seq, (unsigned long long)now[0], (unsigned long long)g_injAtMarkFailed.load(), (unsigned long long)now[1], (unsigned long long)stale,
-                (unsigned long long)g_injSplit.load());
+                (unsigned long long)g_injSplit.load(), (unsigned long long)g_injSecondList.load(), (unsigned long long)g_injSecondTime.load(), (unsigned long long)g_injSecondAtMark.load(), g_injPresentMs);
     }
     if (p % 600 == 0)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
