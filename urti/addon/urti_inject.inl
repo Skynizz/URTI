@@ -78,6 +78,9 @@ struct InjMark
 {
     uint64_t colour = 0, motion = 0, depth = 0;
     D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON; // (depth: its depth plane's, the first one listed)
+    // the image's state where URTI's list runs (just before the game's list with this barrier): a render target, unless it was made readable
+    // in an earlier list
+    D3D12_RESOURCE_STATES colourState = D3D12_RESOURCE_STATE_RENDER_TARGET;
     // the camera of this frame (Unreal Engine: the view most bound while the frame is recorded; the one published at the present is the
     // previous frame's: one frame of motion off, the world map smeared)
     float cam[32] = {};
@@ -88,11 +91,11 @@ std::unordered_map<uint64_t, InjMark> g_injMarks; // native list -> what its bar
 // barrier than the colour's (Stellar Blade, Unreal Engine 4)
 struct InjSeen
 {
-    uint64_t motion = 0, depth = 0;
+    uint64_t motion = 0, depth = 0, colour = 0; // (colour: the last render-sized image finished as a render target in this list)
     D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
 };
 std::unordered_map<uint64_t, InjSeen> g_injSeen;
-std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 };
+std::atomic<uint64_t> g_injFromEarlier{ 0 }, g_injOwnMotion{ 0 }, g_injOtherPass{ 0 }, g_injGbufOld{ 0 }, g_injColourEarlier{ 0 };
 // adaptation to the game, measured in it: which motion and which normals are the more exact (urti.ini inject_motion_src=, inject_normal_src=:
 // 0 measured, 1 the game's, 2 URTI's own)
 int g_injMotionSrc = 0, g_injNormalSrc = 0;
@@ -192,6 +195,8 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
     device* dev = cmd->get_device();
     bool output = false;
     InjMark mark;
+    uint64_t looseColour = 0;
+    D3D12_RESOURCE_STATES looseState = D3D12_RESOURCE_STATE_COMMON;
     for (uint32_t i = 0; i < count; i++)
     {
         // (unordered access barriers with no resource: all of them; aliasing barriers)
@@ -209,6 +214,9 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             output = true;
         else if (toSrv && renderSized && (before[i] & resource_usage::render_target) != 0 && InjColourFormat(d.texture.format))
             mark.colour = res[i].handle;
+        // (already readable before this barrier: the game used it in an earlier pass; taken only if nothing better comes)
+        else if (toSrv && renderSized && InjColourFormat(d.texture.format) && !mark.colour && !looseColour)
+            looseColour = res[i].handle, looseState = InjState(before[i]);
         else if (toSrv && renderSized && d.texture.format == format::r16g16_float)
             mark.motion = res[i].handle, mark.motionState = InjState(before[i]);
         // 32-bit depth (with or without stencil): its planes are listed one after the other, the depth's first
@@ -218,28 +226,37 @@ void InjBarrier(command_list* cmd, uint32_t count, const resource* res, const re
             mark.depth = res[i].handle, mark.depthState = InjState(before[i]);
     }
     // (remembered for this list's later barriers)
-    if (mark.motion || mark.depth)
+    if (mark.motion || mark.depth || (mark.colour && !output))
     {
         std::lock_guard<std::mutex> lock(g_injMutex);
         InjSeen& seen = g_injSeen[cmd->get_native()];
+        if (mark.colour && !output)
+            seen.colour = mark.colour;
         if (mark.motion)
             seen.motion = mark.motion, seen.motionState = mark.motionState;
         if (mark.depth)
             seen.depth = mark.depth, seen.depthState = mark.depthState;
     }
-    if (!output || !mark.colour)
-        return;
-    if (!mark.motion || !mark.depth)
+    // the upscaler's output without an image finished in this barrier: one already readable here (made so by an earlier list: finished
+    // before URTI's list runs, which goes just before this one). Not one finished earlier in this same list: at URTI's place it is not drawn yet
+    if (output && !mark.colour && looseColour)
+        mark.colour = looseColour, mark.colourState = looseState, g_injColourEarlier++;
+    static std::atomic<uint32_t> outputsAlone{ 0 };
+    if (output && !mark.colour && outputsAlone.fetch_add(1) < 3)
     {
-        std::lock_guard<std::mutex> lock(g_injMutex);
-        if (const auto it = g_injSeen.find(cmd->get_native()); it != g_injSeen.end())
+        Log("URTI inject: a screen-sized image written by a compute pass, no render-sized image with it (screen %ux%u); its barrier list:", sw, sh);
+        for (uint32_t i = 0; i < count; i++)
         {
-            if (!mark.motion && it->second.motion)
-                mark.motion = it->second.motion, mark.motionState = it->second.motionState, g_injFromEarlier++;
-            if (!mark.depth && it->second.depth)
-                mark.depth = it->second.depth, mark.depthState = it->second.depthState, g_injFromEarlier++;
+            if (!res[i].handle)
+                continue;
+            const resource_desc d = dev->get_resource_desc(res[i]);
+            Log("URTI inject:   %u: type %d, %ux%u, format %d, usage %#x -> %#x", i, int(d.type), d.texture.width, d.texture.height, int(d.texture.format), uint32_t(before[i]), uint32_t(after[i]));
         }
     }
+    if (!output || !mark.colour)
+        return;
+    // (motion vectors or depth finished earlier in this same list are not taken: at URTI's place, just before this list, they still hold
+    // the previous frame's; without motion vectors the camera's own motion is computed, without depth nothing is drawn)
     // (a game whose upscaler input lacks what is looked for: its barrier list written out, a few times, to learn its formats)
     static std::atomic<uint32_t> described{ 0 };
     if ((!mark.motion || !mark.depth) && described.fetch_add(1) < 4)
@@ -558,6 +575,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
     }
     else
     {
+        InjTransition(l, colour, mark.colourState, D3D12_RESOURCE_STATE_RENDER_TARGET);
         // 1. copies: this frame's colour (the source of the next frame's reflections, and this pass's input) and the motion vectors
         if (g_inj.colourW != rd.Width || g_inj.colourH != rd.Height)
             g_inj.prevValid = false, g_inj.colourW = uint32_t(rd.Width), g_inj.colourH = rd.Height;
@@ -878,6 +896,7 @@ ID3D12CommandList* InjRecord(const InjMark& mark)
                 g_inj.histCur ^= 1;
             g_inj.prevValid = true, g_inj.cur ^= 1;
         }
+        InjTransition(l, colour, D3D12_RESOURCE_STATE_RENDER_TARGET, mark.colourState);
     }
     if (FAILED(l->Close()))
         return nullptr;
@@ -1069,11 +1088,12 @@ void InjPresent(swapchain* swap)
     if (p % 600 == 0)
         Log("URTI inject: from the depth: %llu injections with it, %llu with reflections; without depth announced %llu, without camera %llu, depth of another size %llu; "
             "reflections: no material copy %llu, no normals copy %llu, another size or old %llu; with the surfaces' colour (bounce, coloured occlusion) %llu; "
-            "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu",
+            "motion vectors or depth from an earlier barrier %llu, the camera's own motion (no motion vectors) %llu; other passes left alone %llu, G-buffer copies too old %llu; "
+            "image from an earlier barrier %llu",
             (unsigned long long)g_injDepthUsed.load(), (unsigned long long)g_injSsrUsed.load(), (unsigned long long)g_injNoDepthMark.load(), (unsigned long long)g_injNoCam.load(),
             (unsigned long long)g_injDepthSize.load(), (unsigned long long)g_injNoMaterial.load(), (unsigned long long)g_injNoNormals.load(), (unsigned long long)g_injGbufSize.load(),
             (unsigned long long)g_injGiUsed.load(), (unsigned long long)g_injFromEarlier.load(), (unsigned long long)g_injOwnMotion.load(),
-            (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load());
+            (unsigned long long)g_injOtherPass.load(), (unsigned long long)g_injGbufOld.load(), (unsigned long long)g_injColourEarlier.load());
     if (p % 600 == 0)
         Log("URTI inject: %llu lists marked, %llu injections (%llu with URTI's composite, %llu without a recent computation of which %llu a frame behind), %llu skipped (GPU behind), %llu refused (twice in a present or another queue)",
             (unsigned long long)g_injMarked.load(), (unsigned long long)g_injDone.load(), (unsigned long long)g_injComposited.load(), (unsigned long long)g_injNoInput.load(),
