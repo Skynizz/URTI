@@ -922,7 +922,10 @@ ID3D12CommandList* InjRecord(const InjMark& mark, ID3D12GraphicsCommandList* int
     // occlusion jump in all directions, 2026-11-29; those keep the published camera, as validated in game)
     // (the frame's own camera only on request: with the world map it was taken for the occlusion too, and the occlusion jumped again
     // every few frames, 2026-11-29; the world map's own pass takes it separately)
-    if (mark.hasCam && g_injFrameCam)
+    // (inside the game's list: always the frame's own. The one published at the present is the previous frame's there, recorded mid-frame:
+    // Clair Obscur's motion from it was worse than none, 0.40 against 0.29, and the G-buffer's normals turned with it disagreed with the
+    // depth's from 0.08 to 0.96, 2026-12-01)
+    if (mark.hasCam && (g_injFrameCam || into))
     {
         const float* mc = mark.cam;
         cam.p00 = mc[0], cam.p11 = mc[5], cam.jx = mc[8], cam.jy = mc[9], cam.a = mc[10], cam.b = mc[14];
